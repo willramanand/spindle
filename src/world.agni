@@ -1,0 +1,2108 @@
+/// World container owning entities, component registry, archetypes, resources, and command playback.
+module world;
+
+import entity::{Entity, EntityDirectory, Location};
+import error::EcsError;
+import query::terms::Signature;
+import run::commands::{CommandEntry, CommandOp, Commands};
+import run::diagnostics::{CommandRejectKind, CommandRejection, FlushReport, WorldCounters};
+import run::resources::{ResourceId, ResourceStore};
+import std::any::Any;
+import std::cell::Cell;
+import std::collection::ArrayList;
+import std::memory::core as mem;
+import std::memory::core::AllocError;
+import std::reflect;
+import std::shared::Shared;
+import storage::archetype::ArchetypeCatalog;
+import storage::column::{column_slice, column_slice_mut, push_typed, replace_typed};
+import storage::registry::{ComponentId, ComponentKind, TypeRegistry};
+
+const MAX_U32_INDEX: usize = 4294967295;
+
+fn map_alloc_error(err_val: AllocError): EcsError {
+    match (err_val) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+fn push_reserved<T: Owned>(col: &mut Any, value: T) {
+    match push_typed<T>(col, move value) {
+        ok() => {}
+        err(_) => {
+            assert(false, "World: reserved column push failed");
+        }
+    }
+}
+
+fn ensure_data_allowed<T>(registry: &TypeRegistry) fails EcsError {
+    if let id = registry.lookup<T>() {
+        if let desc = registry.descriptor(id) {
+            if (desc.kind != ComponentKind.data) {
+                return err(EcsError.unsupported_storage);
+            }
+        }
+    }
+    return ok();
+}
+
+fn error_to_reject_kind(e: EcsError): CommandRejectKind {
+    match (e) {
+        .invalid_entity => {
+            return CommandRejectKind.stale_entity;
+        }
+        .wrong_world => {
+            return CommandRejectKind.wrong_world;
+        }
+        .component_duplicate => {
+            return CommandRejectKind.component_duplicate;
+        }
+        .component_absent => {
+            return CommandRejectKind.component_absent;
+        }
+        .capacity_overflow => {
+            return CommandRejectKind.capacity_failure;
+        }
+        .out_of_memory => {
+            return CommandRejectKind.capacity_failure;
+        }
+        _ => {
+            return CommandRejectKind.unsupported_op;
+        }
+    }
+}
+
+fn is_fatal_command_error(e: EcsError): bool {
+    match (e) {
+        .capacity_overflow => {
+            return true;
+        }
+        .out_of_memory => {
+            return true;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn reverse_entries(entries: &mut ArrayList<CommandEntry>) {
+    let n = entries.len();
+    if (n <= 1) {
+        return;
+    }
+    var lo: usize = 0;
+    var hi: usize = n - 1;
+    while (lo < hi) {
+        if let pair = entries.checked_get_two_mut(lo, hi) {
+            mem::swap(pair.first, pair.second);
+        }
+        lo += 1;
+        hi -= 1;
+    }
+}
+
+/// Top-level ECS container owning entity lifetimes, archetype tables, resources, and counters.
+pub struct World {
+    directory: EntityDirectory;
+    registry: TypeRegistry;
+    catalog: ArchetypeCatalog;
+    resources: ResourceStore;
+    stats: WorldCounters;
+    world_gen: u64;
+}
+
+/// Creates an empty world using default block sizing.
+pub fn World.create(): World {
+    return World {
+        directory: EntityDirectory.new(),
+        registry: TypeRegistry.new(),
+        catalog: ArchetypeCatalog.new(),
+        resources: ResourceStore.new(),
+        stats: WorldCounters.new(),
+        world_gen: 0,
+    };
+}
+
+/// Creates an empty world whose archetype blocks target `target_bytes` bytes each.
+pub fn World.with_block_target(target_bytes: usize): World {
+    return World {
+        directory: EntityDirectory.new(),
+        registry: TypeRegistry.new(),
+        catalog: ArchetypeCatalog.with_block_target(target_bytes),
+        resources: ResourceStore.new(),
+        stats: WorldCounters.new(),
+        world_gen: 0,
+    };
+}
+
+/// Creates an empty world whose archetype blocks use a fixed row capacity `cap` (minimum `1`).
+pub fn World.with_forced_block_capacity(cap: usize): World {
+    return World {
+        directory: EntityDirectory.new(),
+        registry: TypeRegistry.new(),
+        catalog: ArchetypeCatalog.with_forced_block_capacity(cap),
+        resources: ResourceStore.new(),
+        stats: WorldCounters.new(),
+        world_gen: 0,
+    };
+}
+
+/// Creates an empty world whose entity slots begin at generation `gen`.
+pub fn World.with_first_generation(gen: u32): World {
+    return World {
+        directory: EntityDirectory.with_first_generation(gen),
+        registry: TypeRegistry.new(),
+        catalog: ArchetypeCatalog.new(),
+        resources: ResourceStore.new(),
+        stats: WorldCounters.new(),
+        world_gen: 0,
+    };
+}
+
+/// Returns the process-unique identifier for this world instance.
+pub fn World.world_id(self: &Self): u64 {
+    return self.directory.world_id();
+}
+
+/// Returns the world reset generation, incremented each time `clear` is called.
+pub fn World.generation(self: &Self): u64 {
+    return self.world_gen;
+}
+
+/// Returns the number of currently live entities in this world.
+pub fn World.entity_count(self: &Self): usize {
+    return self.directory.len();
+}
+
+/// Returns the number of entity slots permanently retired after reaching maximum generation.
+pub fn World.retired_entity_count(self: &Self): usize {
+    return self.directory.retired_count();
+}
+
+/// Returns a snapshot of the cumulative diagnostic counters for this world.
+pub fn World.counters(self: &Self): WorldCounters {
+    return self.stats;
+}
+
+/// Resets all diagnostic counters on this world to zero.
+pub fn World.reset_counters(self: &mut Self) {
+    self.stats.reset();
+}
+
+/// Destroys all entities, archetypes, and live resources, advancing `generation`.
+pub fn World.clear(self: &mut Self) {
+    self.catalog.clear();
+    self.directory.clear();
+    self.resources.clear();
+    self.world_gen += 1;
+}
+
+/// Returns `true` when `e` belongs to this world and refers to a live entity.
+pub fn World.alive(self: &Self, e: Entity): bool {
+    return self.directory.alive(e);
+}
+
+/// Returns `true` when `e` is live in this world and currently carries component or tag `T`.
+pub fn World.has<T>(self: &Self, e: Entity): bool {
+    if let loc = self.directory.get(e) {
+        if let comp_id = self.registry.lookup<T>() {
+            if let arch = self.catalog.get(loc.archetype_id) {
+                return arch.signature.contains(comp_id.raw);
+            }
+        }
+    }
+    return false;
+}
+
+/// Returns the storage `Location` of live entity `e`, or `null` if stale, retired, or foreign.
+pub fn World.location_of(self: &Self, e: Entity): Location? {
+    return self.directory.get(e);
+}
+
+/// Returns the number of archetypes currently allocated in this world's catalog.
+pub fn World.archetype_count(self: &Self): usize {
+    return self.catalog.len();
+}
+
+/// Returns the monotonically increasing structural revision of this world's archetype catalog.
+pub fn World.catalog_revision(self: &Self): u64 {
+    return self.catalog.revision();
+}
+
+/// Registers `T` as a dense data component and returns its stable `ComponentId`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Component descriptor table exceeded `u32::MAX` or layout bounds.
+/// @fails out_of_memory Backing allocator failed to grow the registry.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn World.register_component<T: Owned>(self: &mut Self): ComponentId fails EcsError {
+    return self.registry.register_data<T>();
+}
+
+/// Registers zero-sized `T` as a presence-only tag component and returns its stable `ComponentId`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is non-zero-sized or already registered as a data component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Component descriptor table exceeded `u32::MAX` or layout bounds.
+/// @fails out_of_memory Backing allocator failed to grow the registry.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn World.register_tag<T: Owned>(self: &mut Self): ComponentId fails EcsError {
+    return self.registry.register_tag<T>();
+}
+
+fn World.validate_live_ref(self: &Self, e: Entity): Location fails EcsError {
+    if (!self.directory.belongs_to_world(e)) {
+        return err(EcsError.wrong_world);
+    }
+    if let loc = self.directory.get(e) {
+        return ok(loc);
+    }
+    return err(EcsError.invalid_entity);
+}
+
+fn World.validate_live_mut(self: &mut Self, e: Entity): Location fails EcsError {
+    if (!self.directory.belongs_to_world(e)) {
+        self.stats.handle_failures += 1;
+        return err(EcsError.wrong_world);
+    }
+    if let loc = self.directory.get(e) {
+        return ok(loc);
+    }
+    self.stats.handle_failures += 1;
+    return err(EcsError.invalid_entity);
+}
+
+/// Runs `f` with a shared borrow of component `T` on live entity `e`.
+/// @fails invalid_entity `e` is stale, destroyed, or retired.
+/// @fails wrong_world `e` belongs to a different world instance.
+/// @fails component_absent `T` is unregistered or absent on `e`.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is registered as a tag or column storage type mismatched.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Entity location coordinates disagree with archetype storage.
+pub fn World.read<
+    T: Owned,
+    R,
+    F: FnOnce(&T): R
+>(self: &Self, e: Entity, f: F): R fails EcsError {
+    let loc = try self.validate_live_ref(e);
+    if let comp_id = self.registry.lookup<T>() {
+        if let desc = self.registry.descriptor(comp_id) {
+            if (desc.kind == ComponentKind.tag) {
+                return err(EcsError.unsupported_storage);
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        if let arch = self.catalog.get(loc.archetype_id) {
+            if (!arch.signature.contains(comp_id.raw)) {
+                return err(EcsError.component_absent);
+            }
+            if let col_idx = arch.column_slot(comp_id) {
+                let block_idx = loc.block_id as usize;
+                let row_idx = loc.row as usize;
+                if (block_idx >= arch.blocks.len()) {
+                    return err(EcsError.internal_invariant);
+                }
+                let blk = &arch.blocks[block_idx];
+                if (row_idx >= blk.len() || col_idx >= blk.columns.len()) {
+                    return err(EcsError.internal_invariant);
+                }
+                if let slice = column_slice<T>(&blk.columns[col_idx]) {
+                    return ok(f(&slice[row_idx]));
+                }
+                return err(EcsError.unsupported_storage);
+            }
+            return err(EcsError.internal_invariant);
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.component_absent);
+}
+
+/// Runs `f` with an exclusive borrow of component `T` on live entity `e`.
+/// @fails invalid_entity `e` is stale, destroyed, or retired.
+/// @fails wrong_world `e` belongs to a different world instance.
+/// @fails component_absent `T` is unregistered or absent on `e`.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is registered as a tag or column storage type mismatched.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Entity location coordinates disagree with archetype storage.
+pub fn World.edit<
+    T: Owned,
+    R,
+    F: FnOnce(&mut T): R
+>(self: &mut Self, e: Entity, f: F): R fails EcsError {
+    let loc = try self.validate_live_mut(e);
+    if let comp_id = self.registry.lookup<T>() {
+        if let desc = self.registry.descriptor(comp_id) {
+            if (desc.kind == ComponentKind.tag) {
+                return err(EcsError.unsupported_storage);
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        if let arch = self.catalog.get_mut(loc.archetype_id) {
+            if (!arch.signature.contains(comp_id.raw)) {
+                return err(EcsError.component_absent);
+            }
+            if let col_idx = arch.column_slot(comp_id) {
+                let block_idx = loc.block_id as usize;
+                let row_idx = loc.row as usize;
+                if (block_idx >= arch.blocks.len()) {
+                    return err(EcsError.internal_invariant);
+                }
+                let blk = &mut arch.blocks[block_idx];
+                if (row_idx >= blk.len() || col_idx >= blk.columns.len()) {
+                    return err(EcsError.internal_invariant);
+                }
+                if let slice = column_slice_mut<T>(&mut blk.columns[col_idx]) {
+                    return ok(f(&mut slice[row_idx]));
+                }
+                return err(EcsError.unsupported_storage);
+            }
+            return err(EcsError.internal_invariant);
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.component_absent);
+}
+
+/// Spawns an entity with no components directly into the empty archetype.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block row index, archetype count, or layout exceeded bounds.
+/// @fails out_of_memory Backing allocator failed to reserve directory or block storage.
+/// @fails internal_invariant Archetype catalog returned an inconsistent slot.
+pub fn World.create_empty(self: &mut Self): Entity fails EcsError {
+    let arch_id = try self.catalog.get_or_create(Signature.empty(), &self.registry);
+    try self.directory.try_reserve(1);
+    if let arch = self.catalog.get_mut(arch_id) {
+        let block_id = try arch.ensure_non_full_block();
+        let blk = &mut arch.blocks[block_id as usize];
+        try blk.try_reserve_one(arch.data_ops.as_slice());
+        let row = blk.len();
+        if (row > MAX_U32_INDEX) {
+            return err(EcsError.capacity_overflow);
+        }
+        let loc = Location { archetype_id: arch_id, block_id: block_id, row: row as u32 };
+        let e = try self.directory.try_insert(loc);
+        blk.entities.push_within_capacity(e);
+        arch.on_row_added(block_id);
+        return ok(e);
+    }
+    return err(EcsError.internal_invariant);
+}
+
+/// Spawns an entity with component `A` directly into its final archetype without migration.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `A` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block row index, registry, catalog, or layout exceeded bounds.
+/// @fails out_of_memory Backing allocator failed to reserve metadata, directory, or block storage.
+/// @fails internal_invariant Archetype column slot lookup disagreed with its signature.
+pub fn World.create_one<A: Owned>(self: &mut Self, a: A): Entity fails EcsError {
+    let id_a = try self.registry.register_data<A>();
+    let raw_ids: u32[1] = [id_a.raw];
+    let sig = try Signature.from_unsorted(&raw_ids);
+    let arch_id = try self.catalog.get_or_create(move sig, &self.registry);
+    try self.directory.try_reserve(1);
+    if let arch = self.catalog.get_mut(arch_id) {
+        if let slot_a = arch.column_slot(id_a) {
+            let block_id = try arch.ensure_non_full_block();
+            let blk = &mut arch.blocks[block_id as usize];
+            try blk.try_reserve_one(arch.data_ops.as_slice());
+            let row = blk.len();
+            if (row > MAX_U32_INDEX) {
+                return err(EcsError.capacity_overflow);
+            }
+            let loc = Location { archetype_id: arch_id, block_id: block_id, row: row as u32 };
+            let e = try self.directory.try_insert(loc);
+            blk.entities.push_within_capacity(e);
+            push_reserved<A>(&mut blk.columns[slot_a], move a);
+            arch.on_row_added(block_id);
+            return ok(e);
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.internal_invariant);
+}
+
+/// Spawns an entity with components `(A, B)` directly into its final archetype without migration.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate `A` and `B` have the same `TypeId`.
+/// @fails unsupported_storage `A` or `B` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block row index, registry, catalog, or layout exceeded bounds.
+/// @fails out_of_memory Backing allocator failed to reserve metadata, directory, or block storage.
+/// @fails internal_invariant Archetype column slot lookup disagreed with its signature.
+pub fn World.create_pair<
+    A: Owned,
+    B: Owned
+>(self: &mut Self, a: A, b: B,): Entity fails EcsError {
+    let ta = reflect::type_id<A>();
+    let tb = reflect::type_id<B>();
+    if (ta == tb) {
+        return err(EcsError.component_duplicate);
+    }
+    try ensure_data_allowed<A>(&self.registry);
+    try ensure_data_allowed<B>(&self.registry);
+    let id_a = try self.registry.register_data<A>();
+    let id_b = try self.registry.register_data<B>();
+    let raw_ids: u32[2] = [id_a.raw, id_b.raw];
+    let sig = try Signature.from_unsorted(&raw_ids);
+    let arch_id = try self.catalog.get_or_create(move sig, &self.registry);
+    try self.directory.try_reserve(1);
+    if let arch = self.catalog.get_mut(arch_id) {
+        if let slot_a = arch.column_slot(id_a) {
+            if let slot_b = arch.column_slot(id_b) {
+                let block_id = try arch.ensure_non_full_block();
+                let blk = &mut arch.blocks[block_id as usize];
+                try blk.try_reserve_one(arch.data_ops.as_slice());
+                let row = blk.len();
+                if (row > MAX_U32_INDEX) {
+                    return err(EcsError.capacity_overflow);
+                }
+                let loc = Location {
+                    archetype_id: arch_id,
+                    block_id: block_id,
+                    row: row as u32
+                };
+                let e = try self.directory.try_insert(loc);
+                blk.entities.push_within_capacity(e);
+                push_reserved<A>(&mut blk.columns[slot_a], move a);
+                push_reserved<B>(&mut blk.columns[slot_b], move b);
+                arch.on_row_added(block_id);
+                return ok(e);
+            }
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.internal_invariant);
+}
+
+/// Spawns an entity with components `(A, B, C)` directly into its final archetype without migration.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Two or more component types share the same `TypeId`.
+/// @fails unsupported_storage One or more types are already registered as tag components.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block row index, registry, catalog, or layout exceeded bounds.
+/// @fails out_of_memory Backing allocator failed to reserve metadata, directory, or block storage.
+/// @fails internal_invariant Archetype column slot lookup disagreed with its signature.
+pub fn World.create_triple<
+    A: Owned,
+    B: Owned,
+    C: Owned
+>(self: &mut Self, a: A, b: B, c: C,): Entity fails EcsError {
+    let ta = reflect::type_id<A>();
+    let tb = reflect::type_id<B>();
+    let tc = reflect::type_id<C>();
+    if (ta == tb || ta == tc || tb == tc) {
+        return err(EcsError.component_duplicate);
+    }
+    try ensure_data_allowed<A>(&self.registry);
+    try ensure_data_allowed<B>(&self.registry);
+    try ensure_data_allowed<C>(&self.registry);
+    let id_a = try self.registry.register_data<A>();
+    let id_b = try self.registry.register_data<B>();
+    let id_c = try self.registry.register_data<C>();
+    let raw_ids: u32[3] = [id_a.raw, id_b.raw, id_c.raw];
+    let sig = try Signature.from_unsorted(&raw_ids);
+    let arch_id = try self.catalog.get_or_create(move sig, &self.registry);
+    try self.directory.try_reserve(1);
+    if let arch = self.catalog.get_mut(arch_id) {
+        if let slot_a = arch.column_slot(id_a) {
+            if let slot_b = arch.column_slot(id_b) {
+                if let slot_c = arch.column_slot(id_c) {
+                    let block_id = try arch.ensure_non_full_block();
+                    let blk = &mut arch.blocks[block_id as usize];
+                    try blk.try_reserve_one(arch.data_ops.as_slice());
+                    let row = blk.len();
+                    if (row > MAX_U32_INDEX) {
+                        return err(EcsError.capacity_overflow);
+                    }
+                    let loc = Location {
+                        archetype_id: arch_id,
+                        block_id: block_id,
+                        row: row as u32,
+                    };
+                    let e = try self.directory.try_insert(loc);
+                    blk.entities.push_within_capacity(e);
+                    push_reserved<A>(&mut blk.columns[slot_a], move a);
+                    push_reserved<B>(&mut blk.columns[slot_b], move b);
+                    push_reserved<C>(&mut blk.columns[slot_c], move c);
+                    arch.on_row_added(block_id);
+                    return ok(e);
+                }
+            }
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.internal_invariant);
+}
+
+/// Spawns an entity with components `(A, B, C, D)` directly into its final archetype without migration.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Two or more component types share the same `TypeId`.
+/// @fails unsupported_storage One or more types are already registered as tag components.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block row index, registry, catalog, or layout exceeded bounds.
+/// @fails out_of_memory Backing allocator failed to reserve metadata, directory, or block storage.
+/// @fails internal_invariant Archetype column slot lookup disagreed with its signature.
+pub fn World.create_quad<
+    A: Owned,
+    B: Owned,
+    C: Owned,
+    D: Owned
+>(self: &mut Self, a: A, b: B, c: C, d: D,): Entity fails EcsError {
+    let ta = reflect::type_id<A>();
+    let tb = reflect::type_id<B>();
+    let tc = reflect::type_id<C>();
+    let td = reflect::type_id<D>();
+    if (ta == tb || ta == tc || ta == td || tb == tc || tb == td || tc == td) {
+        return err(EcsError.component_duplicate);
+    }
+    try ensure_data_allowed<A>(&self.registry);
+    try ensure_data_allowed<B>(&self.registry);
+    try ensure_data_allowed<C>(&self.registry);
+    try ensure_data_allowed<D>(&self.registry);
+    let id_a = try self.registry.register_data<A>();
+    let id_b = try self.registry.register_data<B>();
+    let id_c = try self.registry.register_data<C>();
+    let id_d = try self.registry.register_data<D>();
+    let raw_ids: u32[4] = [id_a.raw, id_b.raw, id_c.raw, id_d.raw];
+    let sig = try Signature.from_unsorted(&raw_ids);
+    let arch_id = try self.catalog.get_or_create(move sig, &self.registry);
+    try self.directory.try_reserve(1);
+    if let arch = self.catalog.get_mut(arch_id) {
+        if let slot_a = arch.column_slot(id_a) {
+            if let slot_b = arch.column_slot(id_b) {
+                if let slot_c = arch.column_slot(id_c) {
+                    if let slot_d = arch.column_slot(id_d) {
+                        let block_id = try arch.ensure_non_full_block();
+                        let blk = &mut arch.blocks[block_id as usize];
+                        try blk.try_reserve_one(arch.data_ops.as_slice());
+                        let row = blk.len();
+                        if (row > MAX_U32_INDEX) {
+                            return err(EcsError.capacity_overflow);
+                        }
+                        let loc = Location {
+                            archetype_id: arch_id,
+                            block_id: block_id,
+                            row: row as u32,
+                        };
+                        let e = try self.directory.try_insert(loc);
+                        blk.entities.push_within_capacity(e);
+                        push_reserved<A>(&mut blk.columns[slot_a], move a);
+                        push_reserved<B>(&mut blk.columns[slot_b], move b);
+                        push_reserved<C>(&mut blk.columns[slot_c], move c);
+                        push_reserved<D>(&mut blk.columns[slot_d], move d);
+                        arch.on_row_added(block_id);
+                        return ok(e);
+                    }
+                }
+            }
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.internal_invariant);
+}
+
+fn World.resolve_add_archetype(
+    self: &mut Self,
+    src_arch_id: u32,
+    comp_id: ComponentId,
+): u32 fails EcsError {
+    if let src_arch = self.catalog.get(src_arch_id) {
+        if (src_arch.signature.contains(comp_id.raw)) {
+            return err(EcsError.component_duplicate);
+        }
+        if let cached = src_arch.add_edges.get(&comp_id.raw) {
+            return ok(*cached);
+        }
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+    var dst_sig = Signature.empty();
+    if let src_arch = self.catalog.get(src_arch_id) {
+        dst_sig = try src_arch.signature.with_added(comp_id.raw);
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+    let dst_arch_id = try self.catalog.get_or_create(move dst_sig, &self.registry);
+    if let pair = self.catalog.get_two_mut(src_arch_id, dst_arch_id) {
+        match pair.first.add_edges.try_insert(comp_id.raw, dst_arch_id) {
+            ok(_prev) => {}
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+        match pair.second.remove_edges.try_insert(comp_id.raw, src_arch_id) {
+            ok(_prev) => {}
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+    return ok(dst_arch_id);
+}
+
+fn World.resolve_remove_archetype(
+    self: &mut Self,
+    src_arch_id: u32,
+    comp_id: ComponentId,
+): u32 fails EcsError {
+    if let src_arch = self.catalog.get(src_arch_id) {
+        if (!src_arch.signature.contains(comp_id.raw)) {
+            return err(EcsError.component_absent);
+        }
+        if let cached = src_arch.remove_edges.get(&comp_id.raw) {
+            return ok(*cached);
+        }
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+    var dst_sig = Signature.empty();
+    if let src_arch = self.catalog.get(src_arch_id) {
+        dst_sig = try src_arch.signature.with_removed(comp_id.raw);
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+    let dst_arch_id = try self.catalog.get_or_create(move dst_sig, &self.registry);
+    if let pair = self.catalog.get_two_mut(src_arch_id, dst_arch_id) {
+        match pair.first.remove_edges.try_insert(comp_id.raw, dst_arch_id) {
+            ok(_prev) => {}
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+        match pair.second.add_edges.try_insert(comp_id.raw, src_arch_id) {
+            ok(_prev) => {}
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+    return ok(dst_arch_id);
+}
+
+fn World.add_erased(
+    self: &mut Self,
+    e: Entity,
+    comp_id: ComponentId,
+    payload: Any?,
+) fails EcsError {
+    let src_loc = try self.validate_live_mut(e);
+    var is_data = false;
+    if let desc = self.registry.descriptor(comp_id) {
+        is_data = desc.kind == ComponentKind.data;
+        let expected_tid = desc.type_id;
+        if (is_data) {
+            if let p = &payload {
+                if (p.type_id() != expected_tid) {
+                    return err(EcsError.unsupported_storage);
+                }
+            } else {
+                return err(EcsError.unsupported_storage);
+            }
+        } else if (payload != null) {
+            return err(EcsError.unsupported_storage);
+        }
+    } else {
+        return err(EcsError.component_absent);
+    }
+
+    let src_arch_id = src_loc.archetype_id;
+    let src_block_id = src_loc.block_id;
+    let src_row = src_loc.row as usize;
+    if let src_arch = self.catalog.get(src_arch_id) {
+        let sb_idx = src_block_id as usize;
+        if (
+            sb_idx >= src_arch.blocks.len() || src_row >= src_arch.blocks[sb_idx].len()
+        ) {
+            return err(EcsError.internal_invariant);
+        }
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+
+    let dst_arch_id = try self.resolve_add_archetype(src_arch_id, comp_id);
+    var dst_block_id: u32 = 0;
+    var dst_row: usize = 0;
+    var new_col_slot: usize = 0;
+    if let dst_arch = self.catalog.get_mut(dst_arch_id) {
+        if (is_data) {
+            if let s = dst_arch.column_slot(comp_id) {
+                new_col_slot = s;
+            } else {
+                return err(EcsError.internal_invariant);
+            }
+        }
+        dst_block_id = try dst_arch.ensure_non_full_block();
+        let dst_blk = &mut dst_arch.blocks[dst_block_id as usize];
+        try dst_blk.try_reserve_one(dst_arch.data_ops.as_slice());
+        dst_row = dst_blk.len();
+        if (dst_row > MAX_U32_INDEX) {
+            return err(EcsError.capacity_overflow);
+        }
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+
+    if let pair = self.catalog.get_two_mut(src_arch_id, dst_arch_id) {
+        let src_blk = &mut pair.first.blocks[src_block_id as usize];
+        let dst_blk = &mut pair.second.blocks[dst_block_id as usize];
+
+        if (is_data) {
+            if let boxed = move payload {
+                try (pair.second.data_ops[new_col_slot].push_any)(
+                    &mut dst_blk.columns[new_col_slot],
+                    move boxed,
+                );
+            } else {
+                return err(EcsError.unsupported_storage);
+            }
+        }
+
+        var si: usize = 0;
+        var di: usize = 0;
+        while (di < pair.second.data_components.len()) {
+            if (is_data && di == new_col_slot) {
+                di += 1;
+                continue;
+            }
+            let transferred = (pair.first.data_ops[si].transfer_row)(
+                &mut src_blk.columns[si],
+                &mut dst_blk.columns[di],
+                src_row,
+            );
+            assert(transferred, "World.add_erased: column transfer failed");
+            si += 1;
+            di += 1;
+        }
+
+        let moved_e = src_blk.entities.swap_remove(src_row);
+        dst_blk.entities.push_within_capacity(moved_e);
+        if (src_row < src_blk.entities.len()) {
+            let displaced = src_blk.entities[src_row];
+            let repaired = self.directory.set_location(
+                displaced,
+                Location {
+                    archetype_id: src_arch_id,
+                    block_id: src_block_id,
+                    row: src_loc.row,
+                },
+            );
+            assert(repaired, "World.add_erased: displaced entity missing from directory");
+        }
+        let updated = self.directory.set_location(
+            moved_e,
+            Location {
+                archetype_id: dst_arch_id,
+                block_id: dst_block_id,
+                row: dst_row as u32, // bounded: checked against MAX_U32_INDEX above
+            },
+        );
+        assert(updated, "World.add_erased: moved entity missing from directory");
+        pair.first.on_row_removed(src_block_id);
+        pair.second.on_row_added(dst_block_id);
+        self.stats.migrations += 1;
+        return ok();
+    }
+    return err(EcsError.internal_invariant);
+}
+
+fn World.replace_erased(
+    self: &mut Self,
+    e: Entity,
+    comp_id: ComponentId,
+    payload: Any,
+) fails EcsError {
+    let loc = try self.validate_live_mut(e);
+    if let desc = self.registry.descriptor(comp_id) {
+        if (desc.kind == ComponentKind.tag || payload.type_id() != desc.type_id) {
+            return err(EcsError.unsupported_storage);
+        }
+    } else {
+        return err(EcsError.component_absent);
+    }
+    if let arch = self.catalog.get_mut(loc.archetype_id) {
+        if (!arch.signature.contains(comp_id.raw)) {
+            return err(EcsError.component_absent);
+        }
+        if let col_idx = arch.column_slot(comp_id) {
+            let block_idx = loc.block_id as usize;
+            let row_idx = loc.row as usize;
+            if (block_idx >= arch.blocks.len()) {
+                return err(EcsError.internal_invariant);
+            }
+            let blk = &mut arch.blocks[block_idx];
+            if (row_idx >= blk.len() || col_idx >= blk.columns.len()) {
+                return err(EcsError.internal_invariant);
+            }
+            return (arch.data_ops[col_idx].replace_any)(
+                &mut blk.columns[col_idx],
+                row_idx,
+                move payload,
+            );
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.internal_invariant);
+}
+
+fn World.remove_by_id(self: &mut Self, e: Entity, comp_id: ComponentId) fails EcsError {
+    let src_loc = try self.validate_live_mut(e);
+    let src_arch_id = src_loc.archetype_id;
+    let src_block_id = src_loc.block_id;
+    let src_row = src_loc.row as usize;
+    var has_removed_col = false;
+    var removed_col_slot: usize = 0;
+    if let src_arch = self.catalog.get(src_arch_id) {
+        if (!src_arch.signature.contains(comp_id.raw)) {
+            return err(EcsError.component_absent);
+        }
+        let sb_idx = src_block_id as usize;
+        if (
+            sb_idx >= src_arch.blocks.len() || src_row >= src_arch.blocks[sb_idx].len()
+        ) {
+            return err(EcsError.internal_invariant);
+        }
+        if let rem_slot = src_arch.column_slot(comp_id) {
+            has_removed_col = true;
+            removed_col_slot = rem_slot;
+        }
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+
+    let dst_arch_id = try self.resolve_remove_archetype(src_arch_id, comp_id);
+    var dst_block_id: u32 = 0;
+    var dst_row: usize = 0;
+    if let dst_arch = self.catalog.get_mut(dst_arch_id) {
+        dst_block_id = try dst_arch.ensure_non_full_block();
+        let dst_blk = &mut dst_arch.blocks[dst_block_id as usize];
+        try dst_blk.try_reserve_one(dst_arch.data_ops.as_slice());
+        dst_row = dst_blk.len();
+        if (dst_row > MAX_U32_INDEX) {
+            return err(EcsError.capacity_overflow);
+        }
+    } else {
+        return err(EcsError.internal_invariant);
+    }
+
+    if let pair = self.catalog.get_two_mut(src_arch_id, dst_arch_id) {
+        let src_blk = &mut pair.first.blocks[src_block_id as usize];
+        let dst_blk = &mut pair.second.blocks[dst_block_id as usize];
+
+        var si: usize = 0;
+        var di: usize = 0;
+        while (si < pair.first.data_components.len()) {
+            if (has_removed_col && si == removed_col_slot) {
+                let dropped = (pair.first.data_ops[si].swap_remove_drop)(
+                    &mut src_blk.columns[si],
+                    src_row,
+                );
+                assert(dropped, "World.remove_by_id: swap_remove_drop failed");
+                si += 1;
+                continue;
+            }
+            let transferred = (pair.first.data_ops[si].transfer_row)(
+                &mut src_blk.columns[si],
+                &mut dst_blk.columns[di],
+                src_row,
+            );
+            assert(transferred, "World.remove_by_id: column transfer failed");
+            si += 1;
+            di += 1;
+        }
+
+        let moved_e = src_blk.entities.swap_remove(src_row);
+        dst_blk.entities.push_within_capacity(moved_e);
+        if (src_row < src_blk.entities.len()) {
+            let displaced = src_blk.entities[src_row];
+            let repaired = self.directory.set_location(
+                displaced,
+                Location {
+                    archetype_id: src_arch_id,
+                    block_id: src_block_id,
+                    row: src_loc.row,
+                },
+            );
+            assert(repaired, "World.remove_by_id: displaced entity missing from directory");
+        }
+        let updated = self.directory.set_location(
+            moved_e,
+            Location {
+                archetype_id: dst_arch_id,
+                block_id: dst_block_id,
+                row: dst_row as u32, // bounded: checked against MAX_U32_INDEX above
+            },
+        );
+        assert(updated, "World.remove_by_id: moved entity missing from directory");
+        pair.first.on_row_removed(src_block_id);
+        pair.second.on_row_added(dst_block_id);
+        self.stats.migrations += 1;
+        return ok();
+    }
+    return err(EcsError.internal_invariant);
+}
+
+/// Adds dense data component `T` with `value` to live entity `e`, migrating it to the destination archetype.
+/// @fails invalid_entity `e` is stale, destroyed, or retired.
+/// @fails wrong_world `e` belongs to a different world instance.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate `e` already carries component `T`.
+/// @fails unsupported_storage `T` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block row index, registry, catalog, or layout exceeded bounds.
+/// @fails out_of_memory Backing allocator failed to reserve destination storage or transition edge.
+/// @fails internal_invariant Entity location coordinates disagree with archetype storage.
+pub fn World.add<T: Owned>(self: &mut Self, e: Entity, value: T) fails EcsError {
+    let _loc = try self.validate_live_mut(e);
+    let comp_id = try self.registry.register_data<T>();
+    return self.add_erased(e, comp_id, Any.new<T>(move value));
+}
+
+/// Attaches zero-sized tag component `T` to live entity `e`, migrating it to the destination archetype.
+/// @fails invalid_entity `e` is stale, destroyed, or retired.
+/// @fails wrong_world `e` belongs to a different world instance.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate `e` already carries tag `T`.
+/// @fails unsupported_storage `T` is non-zero-sized or already registered as a data component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block row index, registry, catalog, or layout exceeded bounds.
+/// @fails out_of_memory Backing allocator failed to reserve destination storage or transition edge.
+/// @fails internal_invariant Entity location coordinates disagree with archetype storage.
+pub fn World.add_tag<T: Owned>(self: &mut Self, e: Entity) fails EcsError {
+    let _loc = try self.validate_live_mut(e);
+    let comp_id = try self.registry.register_tag<T>();
+    return self.add_erased(e, comp_id, null);
+}
+
+/// Replaces existing component `T` on live entity `e` in place, dropping the old value exactly once.
+/// @fails invalid_entity `e` is stale, destroyed, or retired.
+/// @fails wrong_world `e` belongs to a different world instance.
+/// @fails component_absent `T` is unregistered or absent on `e`.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is registered as a tag or column storage type mismatched.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Row index exceeded column length bounds.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Entity location coordinates disagree with archetype storage.
+pub fn World.replace<T: Owned>(self: &mut Self, e: Entity, value: T) fails EcsError {
+    let loc = try self.validate_live_mut(e);
+    if let comp_id = self.registry.lookup<T>() {
+        if let desc = self.registry.descriptor(comp_id) {
+            if (desc.kind == ComponentKind.tag) {
+                return err(EcsError.unsupported_storage);
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        if let arch = self.catalog.get_mut(loc.archetype_id) {
+            if (!arch.signature.contains(comp_id.raw)) {
+                return err(EcsError.component_absent);
+            }
+            if let col_idx = arch.column_slot(comp_id) {
+                let block_idx = loc.block_id as usize;
+                let row_idx = loc.row as usize;
+                if (block_idx >= arch.blocks.len()) {
+                    return err(EcsError.internal_invariant);
+                }
+                let blk = &mut arch.blocks[block_idx];
+                if (row_idx >= blk.len() || col_idx >= blk.columns.len()) {
+                    return err(EcsError.internal_invariant);
+                }
+                return replace_typed<T>(&mut blk.columns[col_idx], row_idx, move value);
+            }
+            return err(EcsError.internal_invariant);
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.component_absent);
+}
+
+/// Removes component or tag `T` from live entity `e`, dropping any removed data value once and migrating `e`.
+/// @fails invalid_entity `e` is stale, destroyed, or retired.
+/// @fails wrong_world `e` belongs to a different world instance.
+/// @fails component_absent `T` is unregistered or absent on `e`.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block row index, catalog, or layout exceeded bounds.
+/// @fails out_of_memory Backing allocator failed to reserve destination storage or transition edge.
+/// @fails internal_invariant Entity location coordinates disagree with archetype storage.
+pub fn World.remove<T: Owned>(self: &mut Self, e: Entity) fails EcsError {
+    let _loc = try self.validate_live_mut(e);
+    if let comp_id = self.registry.lookup<T>() {
+        return self.remove_by_id(e, comp_id);
+    }
+    return err(EcsError.component_absent);
+}
+
+/// Destroys live entity `e`, dropping all owned component values once and invalidating `e`.
+/// @fails invalid_entity `e` is stale, already destroyed, or retired.
+/// @fails wrong_world `e` belongs to a different world instance.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Entity location coordinates disagree with archetype storage.
+pub fn World.destroy(self: &mut Self, e: Entity) fails EcsError {
+    let loc = try self.validate_live_mut(e);
+    let arch_id = loc.archetype_id;
+    let block_id = loc.block_id;
+    let row_idx = loc.row as usize;
+    if let arch = self.catalog.get_mut(arch_id) {
+        let block_idx = block_id as usize;
+        if (block_idx >= arch.blocks.len()) {
+            return err(EcsError.internal_invariant);
+        }
+        let blk = &mut arch.blocks[block_idx];
+        if (row_idx >= blk.len()) {
+            return err(EcsError.internal_invariant);
+        }
+
+        var c: usize = 0;
+        while (c < arch.data_ops.len()) {
+            let dropped = (arch.data_ops[c].swap_remove_drop)(&mut blk.columns[c], row_idx);
+            assert(dropped, "World.destroy: swap_remove_drop failed");
+            c += 1;
+        }
+        let _removed_e = blk.entities.swap_remove(row_idx);
+        if (row_idx < blk.entities.len()) {
+            let displaced = blk.entities[row_idx];
+            let repaired = self.directory.set_location(
+                displaced,
+                Location { archetype_id: arch_id, block_id: block_id, row: loc.row },
+            );
+            assert(repaired, "World.destroy: displaced entity missing from directory");
+        }
+        arch.on_row_removed(block_id);
+        let _old_loc = self.directory.remove(e);
+        return ok();
+    }
+    return err(EcsError.internal_invariant);
+}
+
+/// Inserts a live singleton resource `value` of type `T` and returns its dense `ResourceId`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource A live resource of type `T` is already present in this world.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registered resource count exceeded `u32` bounds.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn World.insert_resource<T: Owned>(self: &mut Self, value: T): ResourceId fails EcsError {
+    return self.resources.insert<T>(move value);
+}
+
+/// Replaces the live singleton resource of type `T`, dropping the old value once.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in this world.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn World.replace_resource<T: Owned>(self: &mut Self, value: T) fails EcsError {
+    return self.resources.replace<T>(move value);
+}
+
+/// Removes and returns ownership of the live singleton resource of type `T`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in this world.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Stored erased resource disagreed with its registered `TypeId`.
+pub fn World.remove_resource<T: Owned>(self: &mut Self): T fails EcsError {
+    return self.resources.remove<T>();
+}
+
+/// Returns `true` when a live singleton resource of type `T` is currently stored.
+pub fn World.has_resource<T>(self: &Self): bool {
+    return self.resources.contains<T>();
+}
+
+/// Runs `f` with a shared borrow of live singleton resource `T`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in this world.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Stored erased resource disagreed with its registered `TypeId`.
+pub fn World.read_resource<T, R, F: FnOnce(&T): R>(self: &Self, f: F): R fails EcsError {
+    return self.resources.with_read<T, R, F>(move f);
+}
+
+/// Runs `f` with an exclusive borrow of live singleton resource `T`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in this world.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Stored erased resource disagreed with its registered `TypeId`.
+pub fn World.write_resource<
+    T,
+    R,
+    F: FnOnce(&mut T): R
+>(self: &mut Self, f: F): R fails EcsError {
+    return self.resources.with_write<T, R, F>(move f);
+}
+
+/// Creates a new deferred command buffer bound to this world's identifier.
+pub fn World.new_commands(self: &Self): Commands {
+    return Commands.new(self.world_id());
+}
+
+fn World.record_command_outcome(
+    self: &mut Self,
+    report: &mut FlushReport,
+    ordinal: u64,
+    actual_world_id: u64,
+    outcome: Result<void, EcsError>,
+): bool {
+    match outcome {
+        ok() => {
+            report.record_applied();
+            self.stats.commands_applied += 1;
+            return false;
+        }
+        err(e) => {
+            let rej = CommandRejection {
+                ordinal: ordinal,
+                kind: error_to_reject_kind(e),
+                expected_world_id: self.world_id(),
+                actual_world_id: actual_world_id,
+            };
+            self.stats.commands_rejected += 1;
+            if (is_fatal_command_error(e)) {
+                report.record_fatal(ordinal, rej);
+                return true;
+            }
+            report.record_rejection(rej);
+            return false;
+        }
+    }
+}
+
+/// Drains and executes all deferred commands in `commands` in enqueue order.
+/// @fails invalid_entity Never emitted by this operation (recorded in `FlushReport`).
+/// @fails wrong_world Never emitted by this operation (recorded in `FlushReport`).
+/// @fails component_absent Never emitted by this operation (recorded in `FlushReport`).
+/// @fails component_duplicate Never emitted by this operation (recorded in `FlushReport`).
+/// @fails unsupported_storage Never emitted by this operation (recorded in `FlushReport`).
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation (recorded as fatal in `FlushReport`).
+/// @fails out_of_memory Never emitted by this operation (recorded as fatal in `FlushReport`).
+/// @fails internal_invariant Never emitted by this operation (recorded in `FlushReport`).
+pub fn World.flush_commands(
+    self: &mut Self,
+    commands: &mut Commands,
+): FlushReport fails EcsError {
+    var entries = commands.take_entries();
+    self.stats.commands_queued += entries.len() as u64;
+    reverse_entries(&mut entries);
+    var report = FlushReport.new();
+    let expected_wid = self.world_id();
+
+    while let entry = entries.pop() {
+        let ordinal = entry.ordinal;
+        match move entry.op {
+            .destroy { entity } => {
+                let target_wid = entity.world_id();
+                if (target_wid != expected_wid) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.wrong_world),
+                    );
+                    continue;
+                }
+                let res = self.destroy(entity);
+                if (self.record_command_outcome(&mut report, ordinal, target_wid, res)) {
+                    self.stats.barriers_flushed += 1;
+                    return ok(report);
+                }
+            }
+            .add_tag { entity, type_id, register_fn } => {
+                let target_wid = entity.world_id();
+                if (target_wid != expected_wid) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.wrong_world),
+                    );
+                    continue;
+                }
+                if (!self.directory.alive(entity)) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.invalid_entity),
+                    );
+                    continue;
+                }
+                match register_fn(&mut self.registry) {
+                    ok(comp_id) => {
+                        if let desc = self.registry.descriptor(comp_id) {
+                            if (desc.type_id != type_id) {
+                                self.record_command_outcome(
+                                    &mut report,
+                                    ordinal,
+                                    target_wid,
+                                    err(EcsError.unsupported_storage),
+                                );
+                                continue;
+                            }
+                        }
+                        let res = self.add_erased(entity, comp_id, null);
+                        if (self.record_command_outcome(&mut report, ordinal, target_wid, res)) {
+                            self.stats.barriers_flushed += 1;
+                            return ok(report);
+                        }
+                    }
+                    err(e) => {
+                        if (self.record_command_outcome(
+                            &mut report,
+                            ordinal,
+                            target_wid,
+                            err(e)
+                        )) {
+                            self.stats.barriers_flushed += 1;
+                            return ok(report);
+                        }
+                    }
+                }
+            }
+            .remove_component { entity, type_id } => {
+                let target_wid = entity.world_id();
+                if (target_wid != expected_wid) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.wrong_world),
+                    );
+                    continue;
+                }
+                if (!self.directory.alive(entity)) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.invalid_entity),
+                    );
+                    continue;
+                }
+                if let comp_id = self.registry.lookup_type_id(type_id) {
+                    let res = self.remove_by_id(entity, comp_id);
+                    if (self.record_command_outcome(&mut report, ordinal, target_wid, res)) {
+                        self.stats.barriers_flushed += 1;
+                        return ok(report);
+                    }
+                } else {
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.component_absent),
+                    );
+                }
+            }
+            .add_component { entity, type_id, register_fn, payload } => {
+                let target_wid = entity.world_id();
+                if (target_wid != expected_wid) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.wrong_world),
+                    );
+                    continue;
+                }
+                if (!self.directory.alive(entity)) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.invalid_entity),
+                    );
+                    continue;
+                }
+                if (payload.type_id() != type_id) {
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.unsupported_storage),
+                    );
+                    continue;
+                }
+                match register_fn(&mut self.registry) {
+                    ok(comp_id) => {
+                        let res = self.add_erased(entity, comp_id, move payload);
+                        if (self.record_command_outcome(&mut report, ordinal, target_wid, res)) {
+                            self.stats.barriers_flushed += 1;
+                            return ok(report);
+                        }
+                    }
+                    err(e) => {
+                        if (self.record_command_outcome(
+                            &mut report,
+                            ordinal,
+                            target_wid,
+                            err(e)
+                        )) {
+                            self.stats.barriers_flushed += 1;
+                            return ok(report);
+                        }
+                    }
+                }
+            }
+            .replace_component { entity, type_id, payload } => {
+                let target_wid = entity.world_id();
+                if (target_wid != expected_wid) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.wrong_world),
+                    );
+                    continue;
+                }
+                if (!self.directory.alive(entity)) {
+                    self.stats.handle_failures += 1;
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.invalid_entity),
+                    );
+                    continue;
+                }
+                if (payload.type_id() != type_id) {
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.unsupported_storage),
+                    );
+                    continue;
+                }
+                if let comp_id = self.registry.lookup_type_id(type_id) {
+                    let res = self.replace_erased(entity, comp_id, move payload);
+                    if (self.record_command_outcome(&mut report, ordinal, target_wid, res)) {
+                        self.stats.barriers_flushed += 1;
+                        return ok(report);
+                    }
+                } else {
+                    self.record_command_outcome(
+                        &mut report,
+                        ordinal,
+                        target_wid,
+                        err(EcsError.component_absent),
+                    );
+                }
+            }
+        }
+    }
+
+    self.stats.barriers_flushed += 1;
+    return ok(report);
+}
+
+/// Borrows the world's component `TypeRegistry` immutably (for query planning and execution).
+pub fn World.registry_ref(self: &Self): &TypeRegistry {
+    return &self.registry;
+}
+
+/// Borrows the world's component `TypeRegistry` mutably (for query planning and execution).
+pub fn World.registry_mut(self: &mut Self): &mut TypeRegistry {
+    return &mut self.registry;
+}
+
+/// Borrows the world's `ArchetypeCatalog` immutably (for query planning and execution).
+pub fn World.catalog_ref(self: &Self): &ArchetypeCatalog {
+    return &self.catalog;
+}
+
+/// Borrows the world's `ArchetypeCatalog` mutably (for query planning and execution).
+pub fn World.catalog_mut(self: &mut Self): &mut ArchetypeCatalog {
+    return &mut self.catalog;
+}
+
+/// Borrows the world's `ResourceStore` immutably (for schedule execution).
+pub fn World.resources_ref(self: &Self): &ResourceStore {
+    return &self.resources;
+}
+
+/// Borrows the world's `ResourceStore` mutably (for schedule execution).
+pub fn World.resources_mut(self: &mut Self): &mut ResourceStore {
+    return &mut self.resources;
+}
+
+struct Position {
+    x: f32;
+    y: f32;
+}
+
+struct Velocity {
+    dx: f32;
+    dy: f32;
+}
+
+struct Health {
+    hp: i32;
+}
+
+struct Armor {
+    rating: i32;
+}
+
+struct Frozen {}
+
+struct TrackedPayload {
+    id: i32;
+    drops: Shared<Cell<usize>>;
+}
+
+TrackedPayload impl not Copy;
+
+drop fn TrackedPayload(self: &mut TrackedPayload) {
+    let cur = self.drops.get().get();
+    self.drops.get().set(cur + 1);
+}
+
+fn expect_ok(res: Result<void, EcsError>) {
+    match res {
+        ok() => {}
+        err(_) => {
+            assert(false, "expected ok Result");
+        }
+    }
+}
+
+fn expect_entity(res: Result<Entity, EcsError>): Entity {
+    match res {
+        ok(e) => {
+            return e;
+        }
+        err(_) => {
+            assert(false, "expected entity Result");
+            return mem::zeroed<Entity>();
+        }
+    }
+}
+
+fn expect_err(res: Result<void, EcsError>, expected: EcsError) {
+    match res {
+        ok() => {
+            assert(false, "expected err Result");
+        }
+        err(e) => {
+            assert(e == expected);
+        }
+    }
+}
+
+fn assert_row(w: &World, e: Entity, expected_row: u32) {
+    if let loc = w.location_of(e) {
+        assert(loc.row == expected_row);
+    } else {
+        assert(false, "expected live entity location");
+    }
+}
+
+fn assert_velocity(w: &World, e: Entity, dx: f32, dy: f32) {
+    match w.read(
+        e,
+        fn(v: &Velocity): bool {
+            return v.dx == dx && v.dy == dy;
+        },
+    ) {
+        ok(matched) => {
+            assert(matched);
+        }
+        err(_) => {
+            assert(false, "failed to read Velocity");
+        }
+    }
+}
+
+test "worked transition freeze destroy unfreeze and slot reuse" {
+    var w = World.create();
+    let a = expect_entity(
+        w.create_pair(Position { x: 1.0, y: 1.0 }, Velocity { dx: 10.0, dy: 11.0 }),
+    );
+    let b = expect_entity(
+        w.create_pair(Position { x: 2.0, y: 2.0 }, Velocity { dx: 20.0, dy: 21.0 }),
+    );
+    let c = expect_entity(
+        w.create_pair(Position { x: 3.0, y: 3.0 }, Velocity { dx: 30.0, dy: 31.0 }),
+    );
+    assert(w.entity_count() == 3);
+    assert(w.counters().migrations == 0);
+    assert_row(&w, a, 0);
+    assert_row(&w, b, 1);
+    assert_row(&w, c, 2);
+
+    // Freeze B: C swap-removes into row 1 of the Position+Velocity archetype.
+    expect_ok(w.add_tag<Frozen>(b));
+    assert(w.has<Frozen>(b));
+    assert(!w.has<Frozen>(c));
+    assert(w.counters().migrations == 1);
+    assert_row(&w, c, 1);
+    assert_velocity(&w, c, 30.0, 31.0);
+
+    // Destroy A: C swap-removes into row 0 with its own velocity intact.
+    expect_ok(w.destroy(a));
+    assert(!w.alive(a));
+    assert(w.entity_count() == 2);
+    assert_row(&w, c, 0);
+    assert_velocity(&w, c, 30.0, 31.0);
+    expect_err(w.destroy(a), EcsError.invalid_entity);
+
+    // Unfreeze B: returns to Position+Velocity archetype without losing components.
+    expect_ok(w.remove<Frozen>(b));
+    assert(!w.has<Frozen>(b));
+    assert(w.counters().migrations == 2);
+    assert_row(&w, b, 1);
+    assert_velocity(&w, b, 20.0, 21.0);
+    assert_velocity(&w, c, 30.0, 31.0);
+
+    // Destroy B and spawn D reusing the slot; old B handle must remain rejected.
+    expect_ok(w.destroy(b));
+    let d = expect_entity(
+        w.create_pair(Position { x: 4.0, y: 4.0 }, Velocity { dx: 40.0, dy: 41.0 }),
+    );
+    assert(d != b);
+    assert(!w.alive(b));
+    assert(w.alive(d));
+    expect_err(w.destroy(b), EcsError.invalid_entity);
+    match w.read(
+        b,
+        fn(v: &Velocity): f32 {
+            return v.dx;
+        },
+    ) {
+        ok(_) => {
+            assert(false, "stale handle B read must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_entity);
+        }
+    }
+    assert_velocity(&w, d, 40.0, 41.0);
+    assert_velocity(&w, c, 30.0, 31.0);
+}
+
+test "forced block capacity 1 with non-copy drop counts" {
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    {
+        var w = World.with_forced_block_capacity(1);
+        let a = expect_entity(
+            w.create_pair(
+                TrackedPayload { id: 1, drops: drops.clone() },
+                Velocity { dx: 1.0, dy: 2.0 },
+            ),
+        );
+        let b = expect_entity(
+            w.create_pair(
+                TrackedPayload { id: 2, drops: drops.clone() },
+                Velocity { dx: 3.0, dy: 4.0 },
+            ),
+        );
+        let c = expect_entity(
+            w.create_pair(
+                TrackedPayload { id: 3, drops: drops.clone() },
+                Velocity { dx: 5.0, dy: 6.0 },
+            ),
+        );
+        assert(drops.get().get() == 0);
+        assert_row(&w, a, 0);
+        assert_row(&w, b, 0);
+        assert_row(&w, c, 0);
+
+        // Freeze B (move preserves payload without dropping).
+        expect_ok(w.add_tag<Frozen>(b));
+        assert(drops.get().get() == 0);
+
+        // Replace A's payload (drops old payload once).
+        expect_ok(w.replace(a, TrackedPayload { id: 10, drops: drops.clone() }));
+        assert(drops.get().get() == 1);
+
+        // Destroy A (drops A's replaced payload once).
+        expect_ok(w.destroy(a));
+        assert(drops.get().get() == 2);
+
+        // Unfreeze B (move preserves payload).
+        expect_ok(w.remove<Frozen>(b));
+        assert(drops.get().get() == 2);
+
+        // Remove TrackedPayload from C (drops C's payload once).
+        expect_ok(w.remove<TrackedPayload>(c));
+        assert(drops.get().get() == 3);
+        assert(!w.has<TrackedPayload>(c));
+        assert_velocity(&w, c, 5.0, 6.0);
+
+        // Destroy B (drops B's payload once).
+        expect_ok(w.destroy(b));
+        assert(drops.get().get() == 4);
+
+        // Duplicate create_pair drops rejected payloads cleanly once.
+        match w.create_pair(
+            TrackedPayload { id: 98, drops: drops.clone() },
+            TrackedPayload { id: 99, drops: drops.clone() },
+        ) {
+            ok(_) => {
+                assert(false, "duplicate create_pair must fail");
+            }
+            err(e) => {
+                assert(e == EcsError.component_duplicate);
+            }
+        }
+        assert(drops.get().get() == 6);
+    }
+    assert(drops.get().get() == 6);
+}
+
+test "create_quad performs zero intermediate migrations" {
+    var w = World.create();
+    let e = expect_entity(
+        w.create_quad(
+            Position { x: 1.0, y: 2.0 },
+            Velocity { dx: 3.0, dy: 4.0 },
+            Health { hp: 100 },
+            Armor { rating: 25 },
+        ),
+    );
+    assert(w.alive(e));
+    assert(w.counters().migrations == 0);
+    assert(w.archetype_count() == 1);
+    assert(w.has<Position>(e));
+    assert(w.has<Velocity>(e));
+    assert(w.has<Health>(e));
+    assert(w.has<Armor>(e));
+
+    match w.edit(
+        e,
+        fn(h: &mut Health): i32 {
+            h.hp = 85;
+            return h.hp;
+        },
+    ) {
+        ok(hp) => {
+            assert(hp == 85);
+        }
+        err(_) => {
+            assert(false, "expected Health edit");
+        }
+    }
+    match w.read(
+        e,
+        fn(h: &Health): i32 {
+            return h.hp;
+        },
+    ) {
+        ok(hp) => {
+            assert(hp == 85);
+        }
+        err(_) => {
+            assert(false, "expected Health read");
+        }
+    }
+}
+
+test "flush_commands conflicts wrong_world and drop counts" {
+    var w1 = World.create();
+    var w2 = World.create();
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+
+    let e1 = expect_entity(
+        w1.create_one(TrackedPayload { id: 1, drops: drops.clone() })
+    );
+    let e2 = expect_entity(w1.create_empty());
+    let foreign = expect_entity(w2.create_empty());
+
+    var cmds = w1.new_commands();
+    // 0: duplicate add of already-present component (rejected, payload dropped once)
+    expect_ok(cmds.add(e1, TrackedPayload { id: 2, drops: drops.clone() }));
+    // 1: first replacement (applied, old id=1 dropped once)
+    expect_ok(cmds.replace(e1, TrackedPayload { id: 3, drops: drops.clone() }));
+    // 2: second replacement (applied, last wins, id=3 dropped once)
+    expect_ok(cmds.replace(e1, TrackedPayload { id: 4, drops: drops.clone() }));
+    // 3: destroy e2 (applied)
+    expect_ok(cmds.destroy(e2));
+    // 4: destroy e2 again (rejected stale_entity)
+    expect_ok(cmds.destroy(e2));
+    // 5: remove after destroy on e2 (rejected stale_entity)
+    expect_ok(cmds.remove<TrackedPayload>(e2));
+    // 6: add after destroy on e2 (rejected stale_entity, payload dropped once)
+    expect_ok(cmds.add(e2, TrackedPayload { id: 5, drops: drops.clone() }));
+    // 7: add tag to live e1 (applied)
+    expect_ok(cmds.add_tag<Frozen>(e1));
+    // 8: duplicate add_tag on e1 (rejected component_duplicate)
+    expect_ok(cmds.add_tag<Frozen>(e1));
+
+    let report = match w1.flush_commands(&mut cmds) {
+        ok(r) => move r,
+        err(_) => {
+            assert(false, "flush_commands failed");
+            return;
+        }
+    };
+    assert(cmds.is_empty());
+    assert(report.applied == 4);
+    assert(report.rejected == 5);
+    assert(report.failed_at_ordinal == null);
+    assert(report.samples.len() == 5);
+    assert(report.samples[0].kind == CommandRejectKind.component_duplicate);
+    assert(report.samples[1].kind == CommandRejectKind.stale_entity);
+    assert(report.samples[2].kind == CommandRejectKind.stale_entity);
+    assert(report.samples[3].kind == CommandRejectKind.stale_entity);
+    assert(report.samples[4].kind == CommandRejectKind.component_duplicate);
+    assert(w1.counters().barriers_flushed == 1);
+    assert(w1.counters().commands_applied == 4);
+    assert(w1.counters().commands_rejected == 5);
+
+    // Dropped: id=2 (dup add), id=1 (replace 1), id=3 (replace 2), id=5 (stale add) => 4 drops.
+    // Live on e1: id=4.
+    assert(drops.get().get() == 4);
+    match w1.read(
+        e1,
+        fn(p: &TrackedPayload): i32 {
+            return p.id;
+        },
+    ) {
+        ok(pid) => {
+            assert(pid == 4);
+        }
+        err(_) => {
+            assert(false, "expected live TrackedPayload on e1");
+        }
+    }
+
+    // Wrong-world command buffer flushed into w1 records wrong_world and drops payload once.
+    var foreign_cmds = w2.new_commands();
+    expect_ok(
+        foreign_cmds.add(foreign, TrackedPayload { id: 9, drops: drops.clone() })
+    );
+    let foreign_report = match w1.flush_commands(&mut foreign_cmds) {
+        ok(r) => move r,
+        err(_) => {
+            assert(false, "foreign flush_commands failed");
+            return;
+        }
+    };
+    assert(foreign_report.applied == 0);
+    assert(foreign_report.rejected == 1);
+    assert(foreign_report.samples[0].kind == CommandRejectKind.wrong_world);
+    assert(foreign_report.samples[0].expected_world_id == w1.world_id());
+    assert(foreign_report.samples[0].actual_world_id == w2.world_id());
+    assert(drops.get().get() == 5);
+    assert(w1.counters().barriers_flushed == 2);
+
+    // Wrong-world direct read check.
+    match w1.read(
+        foreign,
+        fn(p: &TrackedPayload): i32 {
+            return p.id;
+        },
+    ) {
+        ok(_) => {
+            assert(false, "wrong_world direct read must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.wrong_world);
+        }
+    }
+
+    // Clear drops remaining live payload on e1 and advances world generation.
+    let gen_before = w1.generation();
+    w1.clear();
+    assert(w1.generation() == gen_before + 1);
+    assert(w1.entity_count() == 0);
+    assert(w1.archetype_count() == 0);
+    assert(drops.get().get() == 6);
+}
+
+test "world resources and accessors" {
+    var w = World.with_first_generation(7);
+    assert(w.entity_count() == 0);
+    assert(w.retired_entity_count() == 0);
+    assert(!w.has_resource<Health>());
+    let rev0 = w.catalog_revision();
+    let _e = expect_entity(w.create_empty());
+    assert(w.catalog_revision() == rev0 + 1);
+
+    match w.insert_resource(Health { hp: 50 }) {
+        ok(_rid) => {}
+        err(_) => {
+            assert(false, "insert_resource failed");
+        }
+    }
+    assert(w.has_resource<Health>());
+    expect_ok(w.replace_resource(Health { hp: 75 }));
+    match w.write_resource(
+        fn(h: &mut Health): i32 {
+            h.hp += 25;
+            return h.hp;
+        },
+    ) {
+        ok(hp) => {
+            assert(hp == 100);
+        }
+        err(_) => {
+            assert(false, "write_resource failed");
+        }
+    }
+    match w.read_resource(
+        fn(h: &Health): i32 {
+            return h.hp;
+        },
+    ) {
+        ok(hp) => {
+            assert(hp == 100);
+        }
+        err(_) => {
+            assert(false, "read_resource failed");
+        }
+    }
+    match w.remove_resource<Health>() {
+        ok(h) => {
+            assert(h.hp == 100);
+        }
+        err(_) => {
+            assert(false, "remove_resource failed");
+        }
+    }
+    assert(!w.has_resource<Health>());
+    assert(w.registry_ref().len() == 0);
+    assert(w.catalog_ref().len() == 1);
+    assert(w.resources_ref().is_empty());
+    w.reset_counters();
+    assert(w.counters() == WorldCounters.new());
+}

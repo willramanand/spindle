@@ -3,6 +3,31 @@ module spindle;
 
 pub import entity::{Entity, EntityDirectory, Location};
 pub import error::EcsError;
+pub import query::exec::{
+    add_exclude,
+    add_exclude_tag,
+    add_require,
+    add_require_tag,
+    exec_batches_read,
+    exec_batches_read_read,
+    exec_batches_write,
+    exec_batches_write_entity,
+    exec_batches_write_read,
+    exec_batches_write_read_entity,
+    exec_read,
+    exec_read_read,
+    exec_write,
+    exec_write_entity,
+    exec_write_read,
+    exec_write_read_entity,
+    prepare_read,
+    prepare_read_read,
+    prepare_write,
+    prepare_write_entity,
+    prepare_write_read,
+    prepare_write_read_entity,
+    refresh_plan,
+};
 pub import query::plan::{ENTITY_SLOT_SENTINEL, LayoutBinding, PreparedQuery};
 pub import query::terms::{ProjectionKind, ProjectionTerm, QueryTerms, Signature};
 pub import run::commands::{CommandEntry, CommandOp, Commands, RegisterFn};
@@ -31,6 +56,7 @@ pub import run::graph::{
 pub import run::resources::{ResourceId, ResourceStore};
 pub import storage::archetype::{Archetype, ArchetypeCatalog, MAX_RECYCLED_BLOCKS};
 pub import storage::block::{Block, DEFAULT_BLOCK_TARGET_BYTES, compute_block_capacity};
+pub import storage::bundle::{BundleEntry, EntityBundle};
 pub import storage::column::{
     ColumnOps,
     column_slice,
@@ -41,3 +67,4 @@ pub import storage::column::{
     replace_typed,
 };
 pub import storage::registry::{ComponentDescriptor, ComponentId, ComponentKind, TypeRegistry};
+pub import world::World;

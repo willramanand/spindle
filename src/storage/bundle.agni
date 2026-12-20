@@ -1,0 +1,483 @@
+/// Final-signature entity construction bundle owning pending components and tags.
+module storage::bundle;
+
+import error::EcsError;
+import query::terms::Signature;
+import std::any::Any;
+import std::cell::Cell;
+import std::collection::ArrayList;
+import std::memory::core as mem;
+import std::memory::core::AllocError;
+import std::reflect;
+import std::reflect::TypeId;
+import std::reflect::TypeMap;
+import std::shared::Shared;
+import storage::registry::{ComponentId, ComponentKind, TypeRegistry};
+
+/// Type-erased callback that registers a component or tag type in a `TypeRegistry`.
+pub type RegisterFn = fn(&mut TypeRegistry): Result<ComponentId, EcsError>;
+
+fn map_alloc_error(err_val: AllocError): EcsError {
+    match (err_val) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+fn register_data_erased<T: Owned>(reg: &mut TypeRegistry): Result<ComponentId, EcsError> {
+    return reg.register_data<T>();
+}
+
+fn register_tag_erased<T: Owned>(reg: &mut TypeRegistry): Result<ComponentId, EcsError> {
+    return reg.register_tag<T>();
+}
+
+/// Single staged data component or tag entry owned by an `EntityBundle`.
+pub struct BundleEntry {
+    /// Compiler `TypeId` of the staged component or tag type.
+    pub type_id: TypeId;
+    /// Whether this entry holds dense column data or a zero-sized tag.
+    pub kind: ComponentKind;
+    /// Type-erased callback ensuring the entry's type is registered in `TypeRegistry`.
+    pub register_fn: RegisterFn;
+    /// Owned type-erased component payload, or `null` for tag entries.
+    pub payload: Any?;
+}
+
+/// Owning arbitrary-arity builder for constructing an entity in its final archetype signature.
+pub struct EntityBundle {
+    seen: TypeMap<bool>;
+    entries: ArrayList<BundleEntry>;
+}
+
+/// Creates an empty entity bundle with no staged components or tags.
+pub fn EntityBundle.new(): Self {
+    return EntityBundle {
+        seen: TypeMap<bool>.new(),
+        entries: ArrayList<BundleEntry>.new(),
+    };
+}
+
+/// Stages dense data component `T` with `value` in this bundle.
+///
+/// If rejected or if staging fails to allocate, `value` is dropped cleanly once.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate A component or tag with `T`'s `TypeId` is already staged.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Bundle entry buffer size exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow the bundle entry buffer.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn EntityBundle.with<T: Owned>(self: &mut Self, value: T) fails EcsError {
+    let tid = reflect::type_id<T>();
+    if (self.seen.contains(tid)) {
+        return err(EcsError.component_duplicate);
+    }
+    let entry = BundleEntry {
+        type_id: tid,
+        kind: ComponentKind.data,
+        register_fn: register_data_erased<T>,
+        payload: Any.new<T>(move value),
+    };
+    match self.entries.try_push(move entry) {
+        ok() => {
+            self.seen.insert(tid, true);
+            return ok();
+        }
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+}
+
+/// Stages zero-sized marker tag component `T` in this bundle.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate A component or tag with `T`'s `TypeId` is already staged.
+/// @fails unsupported_storage `T` is non-zero-sized and cannot be stored as a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Bundle entry buffer size exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow the bundle entry buffer.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn EntityBundle.with_tag<T: Owned>(self: &mut Self) fails EcsError {
+    if (mem::size_of<T>() != 0) {
+        return err(EcsError.unsupported_storage);
+    }
+    let tid = reflect::type_id<T>();
+    if (self.seen.contains(tid)) {
+        return err(EcsError.component_duplicate);
+    }
+    let entry = BundleEntry {
+        type_id: tid,
+        kind: ComponentKind.tag,
+        register_fn: register_tag_erased<T>,
+        payload: null,
+    };
+    match self.entries.try_push(move entry) {
+        ok() => {
+            self.seen.insert(tid, true);
+            return ok();
+        }
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+}
+
+/// Returns the number of staged component and tag entries currently held.
+pub fn EntityBundle.len(self: &Self): usize {
+    return self.entries.len();
+}
+
+/// Returns `true` when no components or tags are currently staged.
+pub fn EntityBundle.is_empty(self: &Self): bool {
+    return self.entries.is_empty();
+}
+
+/// Drops all staged component payloads and clears the bundle while retaining capacity.
+pub fn EntityBundle.clear(self: &mut Self) {
+    self.entries.clear();
+    self.seen.clear();
+}
+
+/// Registers every staged entry's type in `registry` and returns the canonical sorted `Signature`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Two staged entries resolved to the same component identifier.
+/// @fails unsupported_storage A staged entry conflicts with an existing tag/data registration in `registry`.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or temporary signature buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or signature storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn EntityBundle.resolve_signature(
+    self: &Self,
+    registry: &mut TypeRegistry,
+): Signature fails EcsError {
+    let count = self.entries.len();
+    var raw_ids = ArrayList<u32>.new();
+    if (count > 0) {
+        match raw_ids.try_reserve(count) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+        var i: usize = 0;
+        while (i < count) {
+            let rf = self.entries[i].register_fn;
+            let cid = match rf(registry) {
+                ok(id) => id,
+                err(e) => {
+                    return err(e);
+                }
+            };
+            raw_ids.push_within_capacity(cid.raw);
+            i = i + 1;
+        }
+    }
+    return Signature.from_unsorted(raw_ids.as_slice());
+}
+
+/// Swaps out and returns all staged entries, leaving this bundle empty for reuse.
+pub fn EntityBundle.take_entries(self: &mut Self): ArrayList<BundleEntry> {
+    var empty = ArrayList<BundleEntry>.new();
+    mem::swap(&mut self.entries, &mut empty);
+    self.seen.clear();
+    return empty;
+}
+
+struct BundlePos {
+    x: f32;
+    y: f32;
+}
+
+struct BundleVel {
+    dx: f32;
+    dy: f32;
+}
+
+struct BundleTagA {}
+
+struct BundleTagB {}
+
+struct BundleTracked {
+    value: i32;
+    drops: Shared<Cell<usize>>;
+}
+
+BundleTracked impl not Copy;
+
+drop fn BundleTracked(self: &mut BundleTracked) {
+    let cur = self.drops.get().get();
+    self.drops.get().set(cur + 1);
+}
+
+fn expect_ok(res: Result<void, EcsError>) {
+    match res {
+        ok() => {}
+        err(_) => {
+            assert(false, "expected bundle operation to succeed");
+        }
+    }
+}
+
+test "bundle resolves canonical sorted signature regardless of insertion order" {
+    var reg = TypeRegistry.new();
+    let pos_id = match reg.register_data<BundlePos>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register BundlePos failed");
+            return;
+        }
+    };
+    let vel_id = match reg.register_data<BundleVel>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register BundleVel failed");
+            return;
+        }
+    };
+    let tag_a_id = match reg.register_tag<BundleTagA>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register BundleTagA failed");
+            return;
+        }
+    };
+    let tag_b_id = match reg.register_tag<BundleTagB>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register BundleTagB failed");
+            return;
+        }
+    };
+
+    var bundle_a = EntityBundle.new();
+    assert(bundle_a.is_empty());
+    assert(bundle_a.len() == 0);
+    expect_ok(bundle_a.with<BundlePos>(BundlePos { x: 1.0, y: 2.0 }));
+    expect_ok(bundle_a.with_tag<BundleTagA>());
+    expect_ok(bundle_a.with<BundleVel>(BundleVel { dx: 3.0, dy: 4.0 }));
+    expect_ok(bundle_a.with_tag<BundleTagB>());
+    assert(bundle_a.len() == 4);
+    assert(!bundle_a.is_empty());
+
+    var bundle_b = EntityBundle.new();
+    expect_ok(bundle_b.with_tag<BundleTagB>());
+    expect_ok(bundle_b.with<BundleVel>(BundleVel { dx: 7.0, dy: 8.0 }));
+    expect_ok(bundle_b.with_tag<BundleTagA>());
+    expect_ok(bundle_b.with<BundlePos>(BundlePos { x: 5.0, y: 6.0 }));
+
+    let sig_a = match bundle_a.resolve_signature(&mut reg) {
+        ok(s) => move s,
+        err(_) => {
+            assert(false, "resolve bundle_a failed");
+            return;
+        }
+    };
+    let sig_b = match bundle_b.resolve_signature(&mut reg) {
+        ok(s) => move s,
+        err(_) => {
+            assert(false, "resolve bundle_b failed");
+            return;
+        }
+    };
+    assert(sig_a == sig_b);
+    assert(sig_a.hash_code() == sig_b.hash_code());
+    assert(sig_a.len() == 4);
+    assert(sig_a.contains(pos_id.raw));
+    assert(sig_a.contains(vel_id.raw));
+    assert(sig_a.contains(tag_a_id.raw));
+    assert(sig_a.contains(tag_b_id.raw));
+
+    var fresh_reg = TypeRegistry.new();
+    let fresh_sig = match bundle_a.resolve_signature(&mut fresh_reg) {
+        ok(s) => move s,
+        err(_) => {
+            assert(false, "resolve bundle_a on fresh registry failed");
+            return;
+        }
+    };
+    assert(fresh_sig.len() == 4);
+    assert(fresh_reg.lookup<BundlePos>() != null);
+    assert(fresh_reg.lookup<BundleVel>() != null);
+    assert(fresh_reg.lookup<BundleTagA>() != null);
+    assert(fresh_reg.lookup<BundleTagB>() != null);
+
+    var taken = bundle_a.take_entries();
+    assert(bundle_a.is_empty());
+    assert(bundle_a.len() == 0);
+    assert(taken.len() == 4);
+    assert(taken[0].kind == ComponentKind.data);
+    assert(taken[1].kind == ComponentKind.tag);
+    assert(taken[1].payload == null);
+    if let p = &taken[0].payload {
+        if let pos = p.downcast_ref<BundlePos>() {
+            assert(pos.x == 1.0);
+            assert(pos.y == 2.0);
+        } else {
+            assert(false, "expected BundlePos payload");
+        }
+    } else {
+        assert(false, "expected non-null data payload");
+    }
+
+    // Re-adding a previously taken type succeeds after take_entries cleared seen set.
+    expect_ok(bundle_a.with<BundlePos>(BundlePos { x: 9.0, y: 10.0 }));
+    assert(bundle_a.len() == 1);
+}
+
+test "bundle rejects duplicate component and tag and drops rejected value once" {
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    var bundle = EntityBundle.new();
+
+    match bundle.with_tag<BundlePos>() {
+        ok() => {
+            assert(false, "non-ZST tag must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    assert(bundle.is_empty());
+
+    expect_ok(
+        bundle.with<BundleTracked>(BundleTracked { value: 1, drops: drops.clone() })
+    );
+    assert(drops.get().get() == 0);
+
+    match bundle.with<BundleTracked>(BundleTracked { value: 2, drops: drops.clone() }) {
+        ok() => {
+            assert(false, "duplicate component must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.component_duplicate);
+        }
+    }
+    assert(drops.get().get() == 1);
+    assert(bundle.len() == 1);
+
+    expect_ok(bundle.with_tag<BundleTagA>());
+    match bundle.with_tag<BundleTagA>() {
+        ok() => {
+            assert(false, "duplicate tag must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.component_duplicate);
+        }
+    }
+    match bundle.with<BundleTagA>(BundleTagA {}) {
+        ok() => {
+            assert(false, "data component duplicating staged tag must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.component_duplicate);
+        }
+    }
+    assert(bundle.len() == 2);
+
+    bundle.clear();
+    assert(bundle.is_empty());
+    assert(drops.get().get() == 2);
+
+    // After clear, the same types can be staged again.
+    expect_ok(
+        bundle.with<BundleTracked>(BundleTracked { value: 3, drops: drops.clone() })
+    );
+    expect_ok(bundle.with_tag<BundleTagA>());
+    assert(bundle.len() == 2);
+}
+
+test "abandoning populated bundle drops every non-copy payload once" {
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    {
+        var bundle = EntityBundle.new();
+        expect_ok(
+            bundle.with<BundleTracked>(BundleTracked { value: 10, drops: drops.clone() })
+        );
+        expect_ok(bundle.with_tag<BundleTagA>());
+        expect_ok(bundle.with<BundlePos>(BundlePos { x: 2.0, y: 3.0 }));
+        assert(bundle.len() == 3);
+        assert(drops.get().get() == 0);
+    }
+    assert(drops.get().get() == 1);
+
+    let multi_drops = Shared<Cell<usize>>.new(Cell.new(0));
+    {
+        var bundle = EntityBundle.new();
+        expect_ok(
+            bundle.with<BundleTracked>(
+                BundleTracked { value: 11, drops: multi_drops.clone() }
+            )
+        );
+        expect_ok(
+            bundle.with<BundleTrackedB>(
+                BundleTrackedB { value: 22, drops: multi_drops.clone() }
+            )
+        );
+        expect_ok(
+            bundle.with<BundleTrackedC>(
+                BundleTrackedC { value: 33, drops: multi_drops.clone() }
+            )
+        );
+        assert(bundle.len() == 3);
+        assert(multi_drops.get().get() == 0);
+    }
+    assert(multi_drops.get().get() == 3);
+}
+
+struct BundleTrackedB {
+    value: i32;
+    drops: Shared<Cell<usize>>;
+}
+
+BundleTrackedB impl not Copy;
+
+drop fn BundleTrackedB(self: &mut BundleTrackedB) {
+    let cur = self.drops.get().get();
+    self.drops.get().set(cur + 1);
+}
+
+struct BundleTrackedC {
+    value: i32;
+    drops: Shared<Cell<usize>>;
+}
+
+BundleTrackedC impl not Copy;
+
+drop fn BundleTrackedC(self: &mut BundleTrackedC) {
+    let cur = self.drops.get().get();
+    self.drops.get().set(cur + 1);
+}

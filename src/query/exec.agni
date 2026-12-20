@@ -1,0 +1,2802 @@
+/// Query plan preparation, incremental layout cache refresh, and typed execution engine.
+module query::exec;
+
+import entity::{Entity, EntityDirectory, Location};
+import error::EcsError;
+import query::plan::{ENTITY_SLOT_SENTINEL, LayoutBinding, PreparedQuery};
+import query::terms::{ProjectionKind, ProjectionTerm, QueryTerms, Signature};
+import run::commands::Commands;
+import run::diagnostics::WorldCounters;
+import std::cell::Cell;
+import std::collection::ArrayList;
+import std::memory::core::AllocError;
+import std::reflect;
+import storage::archetype::{Archetype, ArchetypeCatalog};
+import storage::column::{column_slice, column_slice_mut, push_typed};
+import storage::registry::{ComponentId, ComponentKind, TypeRegistry};
+
+const MAX_U32_SLOT: usize = 4294967295;
+
+fn map_alloc_error(e: AllocError): EcsError {
+    match (e) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+fn validate_entity_term(term: ProjectionTerm) fails EcsError {
+    if (term.kind != ProjectionKind.entity) {
+        return err(EcsError.invalid_plan);
+    }
+    return ok();
+}
+
+fn validate_component_term<T: Owned>(
+    registry: &TypeRegistry,
+    term: ProjectionTerm,
+    expected_kind: ProjectionKind
+) fails EcsError {
+    if (term.kind != expected_kind) {
+        return err(EcsError.invalid_plan);
+    }
+    if let desc = registry.descriptor(ComponentId { raw: term.component_id }) {
+        if (desc.kind != ComponentKind.data) {
+            return err(EcsError.invalid_plan);
+        }
+        if (desc.type_id != reflect::type_id<T>()) {
+            return err(EcsError.invalid_plan);
+        }
+        return ok();
+    }
+    return err(EcsError.invalid_plan);
+}
+
+fn validate_plan_read<A: Owned>(
+    registry: &TypeRegistry,
+    plan: &PreparedQuery
+) fails EcsError {
+    let terms = plan.terms().projection_terms();
+    if (terms.len() != 1) {
+        return err(EcsError.invalid_plan);
+    }
+    try validate_component_term<A>(registry, terms[0], ProjectionKind.read);
+    return ok();
+}
+
+fn validate_plan_write<A: Owned>(
+    registry: &TypeRegistry,
+    plan: &PreparedQuery
+) fails EcsError {
+    let terms = plan.terms().projection_terms();
+    if (terms.len() != 1) {
+        return err(EcsError.invalid_plan);
+    }
+    try validate_component_term<A>(registry, terms[0], ProjectionKind.write);
+    return ok();
+}
+
+fn validate_plan_write_read<
+    A: Owned,
+    B: Owned
+>(registry: &TypeRegistry, plan: &PreparedQuery) fails EcsError {
+    let terms = plan.terms().projection_terms();
+    if (terms.len() != 2) {
+        return err(EcsError.invalid_plan);
+    }
+    try validate_component_term<A>(registry, terms[0], ProjectionKind.write);
+    try validate_component_term<B>(registry, terms[1], ProjectionKind.read);
+    if (
+        reflect::type_id<A>() == reflect::type_id<B>() ||
+            terms[0].component_id == terms[1].component_id
+    ) {
+        return err(EcsError.conflicting_access);
+    }
+    return ok();
+}
+
+fn validate_plan_read_read<
+    A: Owned,
+    B: Owned
+>(registry: &TypeRegistry, plan: &PreparedQuery) fails EcsError {
+    let terms = plan.terms().projection_terms();
+    if (terms.len() != 2) {
+        return err(EcsError.invalid_plan);
+    }
+    try validate_component_term<A>(registry, terms[0], ProjectionKind.read);
+    try validate_component_term<B>(registry, terms[1], ProjectionKind.read);
+    return ok();
+}
+
+fn validate_plan_write_entity<A: Owned>(
+    registry: &TypeRegistry,
+    plan: &PreparedQuery
+) fails EcsError {
+    let terms = plan.terms().projection_terms();
+    if (terms.len() != 2) {
+        return err(EcsError.invalid_plan);
+    }
+    try validate_entity_term(terms[0]);
+    try validate_component_term<A>(registry, terms[1], ProjectionKind.write);
+    return ok();
+}
+
+fn validate_plan_write_read_entity<
+    A: Owned,
+    B: Owned
+>(registry: &TypeRegistry, plan: &PreparedQuery) fails EcsError {
+    let terms = plan.terms().projection_terms();
+    if (terms.len() != 3) {
+        return err(EcsError.invalid_plan);
+    }
+    try validate_entity_term(terms[0]);
+    try validate_component_term<A>(registry, terms[1], ProjectionKind.write);
+    try validate_component_term<B>(registry, terms[2], ProjectionKind.read);
+    if (
+        reflect::type_id<A>() == reflect::type_id<B>() ||
+            terms[1].component_id == terms[2].component_id
+    ) {
+        return err(EcsError.conflicting_access);
+    }
+    return ok();
+}
+
+/// Prepares a query plan reading dense component `A` on the specified world.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `A` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query term buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or term storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn prepare_read<A: Owned>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &mut TypeRegistry
+): PreparedQuery fails EcsError {
+    let id_a = try registry.register_data<A>();
+    var terms = QueryTerms.new();
+    try terms.add_read(id_a.raw);
+    return ok(PreparedQuery.new(world_id, world_gen, move terms));
+}
+
+/// Prepares a query plan exclusively writing dense component `A` on the specified world.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `A` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query term buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or term storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn prepare_write<A: Owned>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &mut TypeRegistry
+): PreparedQuery fails EcsError {
+    let id_a = try registry.register_data<A>();
+    var terms = QueryTerms.new();
+    try terms.add_write(id_a.raw);
+    return ok(PreparedQuery.new(world_id, world_gen, move terms));
+}
+
+/// Prepares a query plan writing dense component `A` and reading distinct component `B`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `A` or `B` is already registered as a tag component.
+/// @fails conflicting_access `A` and `B` resolve to the same component type.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query term buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or term storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn prepare_write_read<
+    A: Owned,
+    B: Owned
+>(world_id: u64, world_gen: u64, registry: &mut TypeRegistry): PreparedQuery fails EcsError {
+    let id_a = try registry.register_data<A>();
+    let id_b = try registry.register_data<B>();
+    var terms = QueryTerms.new();
+    try terms.add_write(id_a.raw);
+    try terms.add_read(id_b.raw);
+    return ok(PreparedQuery.new(world_id, world_gen, move terms));
+}
+
+/// Prepares a query plan reading dense components `A` and `B` (`A` and `B` may be the same type).
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `A` or `B` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query term buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or term storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn prepare_read_read<
+    A: Owned,
+    B: Owned
+>(world_id: u64, world_gen: u64, registry: &mut TypeRegistry): PreparedQuery fails EcsError {
+    let id_a = try registry.register_data<A>();
+    let id_b = try registry.register_data<B>();
+    var terms = QueryTerms.new();
+    try terms.add_read(id_a.raw);
+    try terms.add_read(id_b.raw);
+    return ok(PreparedQuery.new(world_id, world_gen, move terms));
+}
+
+/// Prepares a query plan projecting entity handles alongside exclusive writes to component `A`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `A` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query term buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or term storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn prepare_write_entity<A: Owned>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &mut TypeRegistry
+): PreparedQuery fails EcsError {
+    let id_a = try registry.register_data<A>();
+    var terms = QueryTerms.new();
+    try terms.add_entity();
+    try terms.add_write(id_a.raw);
+    return ok(PreparedQuery.new(world_id, world_gen, move terms));
+}
+
+/// Prepares a query plan projecting entity handles, writes to `A`, and reads of distinct `B`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `A` or `B` is already registered as a tag component.
+/// @fails conflicting_access `A` and `B` resolve to the same component type.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query term buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or term storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn prepare_write_read_entity<
+    A: Owned,
+    B: Owned
+>(world_id: u64, world_gen: u64, registry: &mut TypeRegistry): PreparedQuery fails EcsError {
+    let id_a = try registry.register_data<A>();
+    let id_b = try registry.register_data<B>();
+    var terms = QueryTerms.new();
+    try terms.add_entity();
+    try terms.add_write(id_a.raw);
+    try terms.add_read(id_b.raw);
+    return ok(PreparedQuery.new(world_id, world_gen, move terms));
+}
+
+/// Adds a presence-only requirement for dense data component `T`, invalidating cached bindings.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan `T` is already excluded by `plan`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query filter buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or filter storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn add_require<T: Owned>(
+    plan: &mut PreparedQuery,
+    registry: &mut TypeRegistry
+) fails EcsError {
+    let id_t = try registry.register_data<T>();
+    try plan.terms_mut().add_require(id_t.raw);
+    return ok();
+}
+
+/// Adds an exclusion filter for dense data component `T`, invalidating cached bindings.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan `T` is already required by `plan`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query filter buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or filter storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn add_exclude<T: Owned>(
+    plan: &mut PreparedQuery,
+    registry: &mut TypeRegistry
+) fails EcsError {
+    let id_t = try registry.register_data<T>();
+    try plan.terms_mut().add_exclude(id_t.raw);
+    return ok();
+}
+
+/// Adds an exclusion filter for zero-sized tag component `T`, invalidating cached bindings.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is non-zero-sized or already registered as a data component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan `T` is already required by `plan`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query filter buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or filter storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn add_exclude_tag<T: Owned>(
+    plan: &mut PreparedQuery,
+    registry: &mut TypeRegistry
+) fails EcsError {
+    let id_t = try registry.register_tag<T>();
+    try plan.terms_mut().add_exclude(id_t.raw);
+    return ok();
+}
+
+/// Adds a presence-only requirement for zero-sized tag component `T`, invalidating cached bindings.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is non-zero-sized or already registered as a data component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan `T` is already excluded by `plan`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registry or query filter buffer exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate registry or filter storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn add_require_tag<T: Owned>(
+    plan: &mut PreparedQuery,
+    registry: &mut TypeRegistry
+) fails EcsError {
+    let id_t = try registry.register_tag<T>();
+    try plan.terms_mut().add_require(id_t.raw);
+    return ok();
+}
+
+fn build_layout_binding(
+    arch: &Archetype,
+    aid: u32,
+    proj: Slice<ProjectionTerm>
+): LayoutBinding fails EcsError {
+    var slots = match ArrayList<u32>.try_with_capacity(proj.len()) {
+        ok(list) => move list,
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    };
+    var pi: usize = 0;
+    while (pi < proj.len()) {
+        let term = proj[pi];
+        match (term.kind) {
+            .entity => {
+                slots.push_within_capacity(ENTITY_SLOT_SENTINEL);
+            }
+            .read => {
+                if let col_slot = arch.column_slot(ComponentId { raw: term.component_id }) {
+                    if (col_slot >= MAX_U32_SLOT) {
+                        return err(EcsError.capacity_overflow);
+                    }
+                    slots.push_within_capacity(col_slot as u32);
+                } else {
+                    if (arch.signature.contains(term.component_id)) {
+                        return err(EcsError.unsupported_storage);
+                    }
+                    return err(EcsError.internal_invariant);
+                }
+            }
+            .write => {
+                if let col_slot = arch.column_slot(ComponentId { raw: term.component_id }) {
+                    if (col_slot >= MAX_U32_SLOT) {
+                        return err(EcsError.capacity_overflow);
+                    }
+                    slots.push_within_capacity(col_slot as u32);
+                } else {
+                    if (arch.signature.contains(term.component_id)) {
+                        return err(EcsError.unsupported_storage);
+                    }
+                    return err(EcsError.internal_invariant);
+                }
+            }
+        }
+        pi += 1;
+    }
+    return ok(LayoutBinding { archetype_id: aid, column_slots: move slots });
+}
+
+/// Incrementally refreshes cached archetype bindings for `plan` against `catalog`.
+///
+/// Rescans from archetype `0` when `plan.is_dirty()` or when the catalog shrank; otherwise scans
+/// only newly appended archetypes in `plan.last_catalog_len() .. catalog.len()`. Increments
+/// `counters.cache_refreshes` only when a refresh or scan of new layouts actually occurred.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage A projected component term refers to a tag component without column storage.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan `plan` was bound at a different `world_gen` or has mismatched binding slot count.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Archetype ID or column slot index exceeded `u32::MAX` or layout bounds.
+/// @fails out_of_memory Backing allocator failed to grow cached binding storage.
+/// @fails internal_invariant Archetype lookup failed or a matching archetype lacked a required data component.
+pub fn refresh_plan(
+    world_id: u64,
+    world_gen: u64,
+    catalog: &ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    let cat_len = catalog.len();
+    let must_rescan = plan.is_dirty() || plan.last_catalog_len() > cat_len;
+    var start_idx: usize = plan.last_catalog_len();
+    if (must_rescan) {
+        plan.invalidate();
+        start_idx = 0;
+    } else if (start_idx == cat_len) {
+        return ok();
+    }
+
+    var idx = start_idx;
+    while (idx < cat_len) {
+        if (idx > MAX_U32_SLOT) {
+            plan.invalidate();
+            return err(EcsError.capacity_overflow);
+        }
+        let aid = idx as u32;
+        if let arch = catalog.get(aid) {
+            if (plan.terms().matches(&arch.signature)) {
+                let binding = match build_layout_binding(
+                    arch,
+                    aid,
+                    plan.terms().projection_terms()
+                ) {
+                    ok(b) => move b,
+                    err(e) => {
+                        plan.invalidate();
+                        return err(e);
+                    }
+                };
+                match plan.add_binding(move binding) {
+                    ok() => {},
+                    err(e) => {
+                        plan.invalidate();
+                        return err(e);
+                    }
+                }
+            }
+        } else {
+            plan.invalidate();
+            return err(EcsError.internal_invariant);
+        }
+        idx += 1;
+    }
+
+    plan.mark_scanned(cat_len);
+    counters.cache_refreshes += 1;
+    return ok();
+}
+
+/// Executes `f` once per live row across all matching archetypes reading component `A`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime type does not match `ArrayList<A>` or term targets a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component type does not match `read<A>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column length is inconsistent.
+pub fn exec_read<
+    A: Owned,
+    Ctx,
+    F: FnMut(&A, &Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_read<A>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 1) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[0];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a = slot_a_raw as usize;
+        if let arch = catalog.get(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                if let col_a = blk.column_ref(slot_a) {
+                    if let sa = column_slice<A>(col_a) {
+                        if (sa.len() != row_len) {
+                            return err(EcsError.internal_invariant);
+                        }
+                        counters.visited_blocks += 1;
+                        counters.visited_rows += row_len as u64;
+                        var ri: usize = 0;
+                        while (ri < row_len) {
+                            f(&sa[ri], ctx);
+                            ri += 1;
+                        }
+                    } else {
+                        return err(EcsError.unsupported_storage);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per live row across all matching archetypes writing component `A`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime type does not match `ArrayList<A>` or term targets a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component type does not match `write<A>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column length is inconsistent.
+pub fn exec_write<
+    A: Owned,
+    Ctx,
+    F: FnMut(&mut A, &Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &mut ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_write<A>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 1) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[0];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a = slot_a_raw as usize;
+        if let arch = catalog.get_mut(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &mut arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                if let col_a = blk.column_mut(slot_a) {
+                    if let sa = column_slice_mut<A>(col_a) {
+                        if (sa.len() != row_len) {
+                            return err(EcsError.internal_invariant);
+                        }
+                        counters.visited_blocks += 1;
+                        counters.visited_rows += row_len as u64;
+                        var ri: usize = 0;
+                        while (ri < row_len) {
+                            f(&mut sa[ri], ctx);
+                            ri += 1;
+                        }
+                    } else {
+                        return err(EcsError.unsupported_storage);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per live row writing component `A` and reading distinct component `B`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime types do not match `ArrayList<A>` / `ArrayList<B>` or term targets a tag.
+/// @fails conflicting_access Both projected terms refer to the same component or column slot.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component types do not match `write<A>, read<B>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column lengths are inconsistent.
+pub fn exec_write_read<
+    A: Owned,
+    B: Owned,
+    Ctx,
+    F: FnMut(&mut A, &B, &Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &mut ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_write_read<A, B>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 2) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[0];
+        let slot_b_raw = binding.column_slots[1];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL || slot_b_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        if (slot_a_raw == slot_b_raw) {
+            return err(EcsError.conflicting_access);
+        }
+        let slot_a = slot_a_raw as usize;
+        let slot_b = slot_b_raw as usize;
+        if let arch = catalog.get_mut(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &mut arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                if let pair = blk.columns_two_mut(slot_a, slot_b) {
+                    if let sa = column_slice_mut<A>(pair.first) {
+                        if let sb = column_slice<B>(pair.second) {
+                            if (sa.len() != row_len || sb.len() != row_len) {
+                                return err(EcsError.internal_invariant);
+                            }
+                            counters.visited_blocks += 1;
+                            counters.visited_rows += row_len as u64;
+                            var ri: usize = 0;
+                            while (ri < row_len) {
+                                f(&mut sa[ri], &sb[ri], ctx);
+                                ri += 1;
+                            }
+                        } else {
+                            return err(EcsError.unsupported_storage);
+                        }
+                    } else {
+                        return err(EcsError.unsupported_storage);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per live row reading components `A` and `B` (may be identical types).
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime types do not match `ArrayList<A>` / `ArrayList<B>` or term targets a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component types do not match `read<A>, read<B>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column lengths are inconsistent.
+pub fn exec_read_read<
+    A: Owned,
+    B: Owned,
+    Ctx,
+    F: FnMut(&A, &B, &Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_read_read<A, B>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 2) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[0];
+        let slot_b_raw = binding.column_slots[1];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL || slot_b_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a = slot_a_raw as usize;
+        let slot_b = slot_b_raw as usize;
+        if let arch = catalog.get(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                if let col_a = blk.column_ref(slot_a) {
+                    if let col_b = blk.column_ref(slot_b) {
+                        if let sa = column_slice<A>(col_a) {
+                            if let sb = column_slice<B>(col_b) {
+                                if (sa.len() != row_len || sb.len() != row_len) {
+                                    return err(EcsError.internal_invariant);
+                                }
+                                counters.visited_blocks += 1;
+                                counters.visited_rows += row_len as u64;
+                                var ri: usize = 0;
+                                while (ri < row_len) {
+                                    f(&sa[ri], &sb[ri], ctx);
+                                    ri += 1;
+                                }
+                            } else {
+                                return err(EcsError.unsupported_storage);
+                            }
+                        } else {
+                            return err(EcsError.unsupported_storage);
+                        }
+                    } else {
+                        return err(EcsError.internal_invariant);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per live row with the owning entity handle, mutable `A`, and mutable context.
+///
+/// Supports passing `&mut Commands` as `ctx` so systems can record deferred structural mutations
+/// while iterating dense storage.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime type does not match `ArrayList<A>` or term targets a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component type does not match `entity, write<A>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column length is inconsistent.
+pub fn exec_write_entity<
+    A: Owned,
+    Ctx,
+    F: FnMut(Entity, &mut A, &mut Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &mut ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &mut Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_write_entity<A>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 2) {
+            return err(EcsError.invalid_plan);
+        }
+        if (binding.column_slots[0] != ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[1];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a = slot_a_raw as usize;
+        if let arch = catalog.get_mut(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &mut arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                let entities = blk.entities.as_slice();
+                if (slot_a >= blk.columns.len()) {
+                    return err(EcsError.internal_invariant);
+                }
+                if let sa = column_slice_mut<A>(&mut blk.columns[slot_a]) {
+                    if (sa.len() != row_len) {
+                        return err(EcsError.internal_invariant);
+                    }
+                    counters.visited_blocks += 1;
+                    counters.visited_rows += row_len as u64;
+                    var ri: usize = 0;
+                    while (ri < row_len) {
+                        f(entities[ri], &mut sa[ri], ctx);
+                        ri += 1;
+                    }
+                } else {
+                    return err(EcsError.unsupported_storage);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per live row with the owning entity handle, mutable `A`, shared `B`, and mutable context.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime types do not match `ArrayList<A>` / `ArrayList<B>` or term targets a tag.
+/// @fails conflicting_access Component terms refer to the same component or column slot.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component types do not match `entity, write<A>, read<B>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column lengths are inconsistent.
+pub fn exec_write_read_entity<
+    A: Owned,
+    B: Owned,
+    Ctx,
+    F: FnMut(Entity, &mut A, &B, &mut Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &mut ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &mut Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_write_read_entity<A, B>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 3) {
+            return err(EcsError.invalid_plan);
+        }
+        if (binding.column_slots[0] != ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[1];
+        let slot_b_raw = binding.column_slots[2];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL || slot_b_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        if (slot_a_raw == slot_b_raw) {
+            return err(EcsError.conflicting_access);
+        }
+        let slot_a = slot_a_raw as usize;
+        let slot_b = slot_b_raw as usize;
+        if let arch = catalog.get_mut(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &mut arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                let entities = blk.entities.as_slice();
+                if let pair = blk.columns.checked_get_two_mut(slot_a, slot_b) {
+                    if let sa = column_slice_mut<A>(pair.first) {
+                        if let sb = column_slice<B>(pair.second) {
+                            if (sa.len() != row_len || sb.len() != row_len) {
+                                return err(EcsError.internal_invariant);
+                            }
+                            counters.visited_blocks += 1;
+                            counters.visited_rows += row_len as u64;
+                            var ri: usize = 0;
+                            while (ri < row_len) {
+                                f(entities[ri], &mut sa[ri], &sb[ri], ctx);
+                                ri += 1;
+                            }
+                        } else {
+                            return err(EcsError.unsupported_storage);
+                        }
+                    } else {
+                        return err(EcsError.unsupported_storage);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per non-empty block with a shared contiguous slice of component `A`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime type does not match `ArrayList<A>` or term targets a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component type does not match `read<A>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column length is inconsistent.
+pub fn exec_batches_read<
+    A: Owned,
+    Ctx,
+    F: FnMut(Slice<A>, &Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_read<A>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 1) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[0];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a = slot_a_raw as usize;
+        if let arch = catalog.get(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                if let col_a = blk.column_ref(slot_a) {
+                    if let sa = column_slice<A>(col_a) {
+                        if (sa.len() != row_len) {
+                            return err(EcsError.internal_invariant);
+                        }
+                        counters.visited_blocks += 1;
+                        counters.visited_rows += row_len as u64;
+                        f(sa, ctx);
+                    } else {
+                        return err(EcsError.unsupported_storage);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per non-empty block with an exclusive contiguous slice of component `A`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime type does not match `ArrayList<A>` or term targets a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component type does not match `write<A>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column length is inconsistent.
+pub fn exec_batches_write<
+    A: Owned,
+    Ctx,
+    F: FnMut(SliceMut<A>, &Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &mut ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_write<A>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 1) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[0];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a = slot_a_raw as usize;
+        if let arch = catalog.get_mut(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &mut arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                if let col_a = blk.column_mut(slot_a) {
+                    if let sa = column_slice_mut<A>(col_a) {
+                        if (sa.len() != row_len) {
+                            return err(EcsError.internal_invariant);
+                        }
+                        counters.visited_blocks += 1;
+                        counters.visited_rows += row_len as u64;
+                        f(sa, ctx);
+                    } else {
+                        return err(EcsError.unsupported_storage);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per non-empty block with mutable slice `A` and shared slice `B`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime types do not match `ArrayList<A>` / `ArrayList<B>` or term targets a tag.
+/// @fails conflicting_access Both projected terms refer to the same component or column slot.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component types do not match `write<A>, read<B>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column lengths are inconsistent.
+pub fn exec_batches_write_read<
+    A: Owned,
+    B: Owned,
+    Ctx,
+    F: FnMut(SliceMut<A>, Slice<B>, &Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &mut ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_write_read<A, B>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 2) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[0];
+        let slot_b_raw = binding.column_slots[1];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL || slot_b_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        if (slot_a_raw == slot_b_raw) {
+            return err(EcsError.conflicting_access);
+        }
+        let slot_a = slot_a_raw as usize;
+        let slot_b = slot_b_raw as usize;
+        if let arch = catalog.get_mut(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &mut arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                if let pair = blk.columns_two_mut(slot_a, slot_b) {
+                    if let sa = column_slice_mut<A>(pair.first) {
+                        if let sb = column_slice<B>(pair.second) {
+                            if (sa.len() != row_len || sb.len() != row_len) {
+                                return err(EcsError.internal_invariant);
+                            }
+                            counters.visited_blocks += 1;
+                            counters.visited_rows += row_len as u64;
+                            f(sa, sb, ctx);
+                        } else {
+                            return err(EcsError.unsupported_storage);
+                        }
+                    } else {
+                        return err(EcsError.unsupported_storage);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per non-empty block with shared slices `A` and `B` (may be identical types).
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime types do not match `ArrayList<A>` / `ArrayList<B>` or term targets a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component types do not match `read<A>, read<B>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column lengths are inconsistent.
+pub fn exec_batches_read_read<
+    A: Owned,
+    B: Owned,
+    Ctx,
+    F: FnMut(Slice<A>, Slice<B>, &Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_read_read<A, B>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 2) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[0];
+        let slot_b_raw = binding.column_slots[1];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL || slot_b_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a = slot_a_raw as usize;
+        let slot_b = slot_b_raw as usize;
+        if let arch = catalog.get(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                if let col_a = blk.column_ref(slot_a) {
+                    if let col_b = blk.column_ref(slot_b) {
+                        if let sa = column_slice<A>(col_a) {
+                            if let sb = column_slice<B>(col_b) {
+                                if (sa.len() != row_len || sb.len() != row_len) {
+                                    return err(EcsError.internal_invariant);
+                                }
+                                counters.visited_blocks += 1;
+                                counters.visited_rows += row_len as u64;
+                                f(sa, sb, ctx);
+                            } else {
+                                return err(EcsError.unsupported_storage);
+                            }
+                        } else {
+                            return err(EcsError.unsupported_storage);
+                        }
+                    } else {
+                        return err(EcsError.internal_invariant);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per non-empty block with entity handles, mutable slice `A`, and mutable context.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime type does not match `ArrayList<A>` or term targets a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component type does not match `entity, write<A>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column length is inconsistent.
+pub fn exec_batches_write_entity<
+    A: Owned,
+    Ctx,
+    F: FnMut(Slice<Entity>, SliceMut<A>, &mut Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &mut ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &mut Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_write_entity<A>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 2) {
+            return err(EcsError.invalid_plan);
+        }
+        if (binding.column_slots[0] != ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[1];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a = slot_a_raw as usize;
+        if let arch = catalog.get_mut(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &mut arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                let entities = blk.entities.as_slice();
+                if (slot_a >= blk.columns.len()) {
+                    return err(EcsError.internal_invariant);
+                }
+                if let sa = column_slice_mut<A>(&mut blk.columns[slot_a]) {
+                    if (sa.len() != row_len) {
+                        return err(EcsError.internal_invariant);
+                    }
+                    counters.visited_blocks += 1;
+                    counters.visited_rows += row_len as u64;
+                    f(entities, sa, ctx);
+                } else {
+                    return err(EcsError.unsupported_storage);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+/// Executes `f` once per non-empty block with entity handles, mutable slice `A`, shared slice `B`, and mutable context.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world `plan` belongs to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime types do not match `ArrayList<A>` / `ArrayList<B>` or term targets a tag.
+/// @fails conflicting_access Component terms refer to the same component or column slot.
+/// @fails invalid_plan Plan generation, projection arity, access mode, or component types do not match `entity, write<A>, read<B>`.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Cache refresh encountered index or layout overflow.
+/// @fails out_of_memory Cache refresh failed to allocate binding storage.
+/// @fails internal_invariant Cached archetype binding, column slot, or column lengths are inconsistent.
+pub fn exec_batches_write_read_entity<
+    A: Owned,
+    B: Owned,
+    Ctx,
+    F: FnMut(Slice<Entity>, SliceMut<A>, Slice<B>, &mut Ctx)
+>(
+    world_id: u64,
+    world_gen: u64,
+    registry: &TypeRegistry,
+    catalog: &mut ArchetypeCatalog,
+    plan: &mut PreparedQuery,
+    ctx: &mut Ctx,
+    var f: F,
+    counters: &mut WorldCounters
+) fails EcsError {
+    try plan.validate_world(world_id, world_gen);
+    try validate_plan_write_read_entity<A, B>(registry, plan);
+    try refresh_plan(world_id, world_gen, catalog, plan, counters);
+
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        if (binding.column_slots.len() != 3) {
+            return err(EcsError.invalid_plan);
+        }
+        if (binding.column_slots[0] != ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        let slot_a_raw = binding.column_slots[1];
+        let slot_b_raw = binding.column_slots[2];
+        if (slot_a_raw == ENTITY_SLOT_SENTINEL || slot_b_raw == ENTITY_SLOT_SENTINEL) {
+            return err(EcsError.invalid_plan);
+        }
+        if (slot_a_raw == slot_b_raw) {
+            return err(EcsError.conflicting_access);
+        }
+        let slot_a = slot_a_raw as usize;
+        let slot_b = slot_b_raw as usize;
+        if let arch = catalog.get_mut(binding.archetype_id) {
+            counters.matched_layouts += 1;
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &mut arch.blocks[bi];
+                let row_len = blk.entities.len();
+                if (blk.capacity == 0 || row_len == 0) {
+                    bi += 1;
+                    continue;
+                }
+                let entities = blk.entities.as_slice();
+                if let pair = blk.columns.checked_get_two_mut(slot_a, slot_b) {
+                    if let sa = column_slice_mut<A>(pair.first) {
+                        if let sb = column_slice<B>(pair.second) {
+                            if (sa.len() != row_len || sb.len() != row_len) {
+                                return err(EcsError.internal_invariant);
+                            }
+                            counters.visited_blocks += 1;
+                            counters.visited_rows += row_len as u64;
+                            f(entities, sa, sb, ctx);
+                        } else {
+                            return err(EcsError.unsupported_storage);
+                        }
+                    } else {
+                        return err(EcsError.unsupported_storage);
+                    }
+                } else {
+                    return err(EcsError.internal_invariant);
+                }
+                bi += 1;
+            }
+        } else {
+            return err(EcsError.internal_invariant);
+        }
+        li += 1;
+    }
+    return ok();
+}
+
+struct Pos {
+    x: i32;
+    y: i32;
+}
+
+struct Vel {
+    dx: i32;
+    dy: i32;
+}
+
+struct Extra {
+    tag_val: i32;
+}
+
+struct Frozen {}
+
+struct Active {}
+
+fn must_sig(ids: Slice<u32>): Signature {
+    match Signature.from_unsorted(ids) {
+        ok(s) => {
+            return s;
+        }
+        err(_) => {
+            assert(false, "Signature.from_unsorted failed");
+            return Signature.empty();
+        }
+    }
+}
+
+fn must_lookup<T>(registry: &TypeRegistry): ComponentId {
+    if let id = registry.lookup<T>() {
+        return id;
+    }
+    assert(false, "component not registered");
+    return ComponentId { raw: 0 };
+}
+
+fn must_insert_entity(dir: &mut EntityDirectory, arch_id: u32): Entity? {
+    match dir.try_insert(Location { archetype_id: arch_id, block_id: 0, row: 0 }) {
+        ok(h) => {
+            return h;
+        }
+        err(_) => {
+            assert(false, "dir.try_insert failed");
+            return null;
+        }
+    }
+}
+
+fn spawn_pv(
+    catalog: &mut ArchetypeCatalog,
+    registry: &TypeRegistry,
+    dir: &mut EntityDirectory,
+    arch_id: u32,
+    pos_id: ComponentId,
+    vel_id: ComponentId,
+    p: Pos,
+    v: Vel
+) {
+    let e = if let h = must_insert_entity(dir, arch_id) {
+        h
+    } else {
+        return;
+    };
+    if let arch = catalog.get_mut(arch_id) {
+        let bid = match arch.ensure_non_full_block() {
+            ok(id) => id,
+            err(_) => {
+                assert(false, "ensure_non_full_block failed");
+                return;
+            }
+        };
+        if let sp = arch.column_slot(pos_id) {
+            if let sv = arch.column_slot(vel_id) {
+                let _reg_len = registry.len();
+                let blk = &mut arch.blocks[bid as usize];
+                match blk.try_reserve_one(arch.data_ops.as_slice()) {
+                    ok() => {},
+                    err(_) => {
+                        assert(false, "try_reserve_one failed");
+                        return;
+                    }
+                }
+                blk.entities.push_within_capacity(e);
+                match push_typed<Pos>(&mut blk.columns[sp], p) {
+                    ok() => {},
+                    err(_) => {
+                        assert(false, "push Pos failed");
+                        return;
+                    }
+                }
+                match push_typed<Vel>(&mut blk.columns[sv], v) {
+                    ok() => {},
+                    err(_) => {
+                        assert(false, "push Vel failed");
+                        return;
+                    }
+                }
+                arch.on_row_added(bid);
+            } else {
+                assert(false, "missing Vel slot");
+            }
+        } else {
+            assert(false, "missing Pos slot");
+        }
+    } else {
+        assert(false, "missing archetype");
+    }
+}
+
+fn spawn_pve(
+    catalog: &mut ArchetypeCatalog,
+    dir: &mut EntityDirectory,
+    arch_id: u32,
+    pos_id: ComponentId,
+    vel_id: ComponentId,
+    extra_id: ComponentId,
+    p: Pos,
+    v: Vel,
+    ex: Extra
+) {
+    let e = if let h = must_insert_entity(dir, arch_id) {
+        h
+    } else {
+        return;
+    };
+    if let arch = catalog.get_mut(arch_id) {
+        let bid = match arch.ensure_non_full_block() {
+            ok(id) => id,
+            err(_) => {
+                assert(false, "ensure_non_full_block failed");
+                return;
+            }
+        };
+        if let sp = arch.column_slot(pos_id) {
+            if let sv = arch.column_slot(vel_id) {
+                if let se = arch.column_slot(extra_id) {
+                    let blk = &mut arch.blocks[bid as usize];
+                    match blk.try_reserve_one(arch.data_ops.as_slice()) {
+                        ok() => {},
+                        err(_) => {
+                            assert(false, "try_reserve_one failed");
+                            return;
+                        }
+                    }
+                    blk.entities.push_within_capacity(e);
+                    match push_typed<Pos>(&mut blk.columns[sp], p) {
+                        ok() => {},
+                        err(_) => {
+                            assert(false, "push Pos failed");
+                            return;
+                        }
+                    }
+                    match push_typed<Vel>(&mut blk.columns[sv], v) {
+                        ok() => {},
+                        err(_) => {
+                            assert(false, "push Vel failed");
+                            return;
+                        }
+                    }
+                    match push_typed<Extra>(&mut blk.columns[se], ex) {
+                        ok() => {},
+                        err(_) => {
+                            assert(false, "push Extra failed");
+                            return;
+                        }
+                    }
+                    arch.on_row_added(bid);
+                } else {
+                    assert(false, "missing Extra slot");
+                }
+            } else {
+                assert(false, "missing Vel slot");
+            }
+        } else {
+            assert(false, "missing Pos slot");
+        }
+    } else {
+        assert(false, "missing archetype");
+    }
+}
+
+fn step_pos_vel(p: &mut Pos, v: &Vel, step: &i32) {
+    p.x += v.dx * (*step);
+    p.y += v.dy * (*step);
+}
+
+fn unstep_pos_vel_batch(ps: SliceMut<Pos>, vs: Slice<Vel>, step: &i32) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        ps[i].x -= vs[i].dx * (*step);
+        ps[i].y -= vs[i].dy * (*step);
+        i += 1;
+    }
+}
+
+fn sum_pos(p: &Pos, acc: &SumPair) {
+    acc.x.set(acc.x.get() + p.x);
+    acc.y.set(acc.y.get() + p.y);
+}
+
+fn sum_pos_batch(ps: Slice<Pos>, acc: &SumPair) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        acc.x.set(acc.x.get() + ps[i].x);
+        acc.y.set(acc.y.get() + ps[i].y);
+        i += 1;
+    }
+}
+
+fn add_x(p: &mut Pos, d: &i32) {
+    p.x += *d;
+}
+
+fn sub_x_batch(ps: SliceMut<Pos>, d: &i32) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        ps[i].x -= *d;
+        i += 1;
+    }
+}
+
+fn sum_xy_pair(a: &Pos, b: &Pos, acc: &Cell<i32>) {
+    acc.set(acc.get() + a.x + b.y);
+}
+
+fn sum_xy_pair_batch(as_: Slice<Pos>, bs: Slice<Pos>, acc: &Cell<i32>) {
+    var i: usize = 0;
+    while (i < as_.len()) {
+        acc.set(acc.get() + as_[i].x + bs[i].y);
+        i += 1;
+    }
+}
+
+fn sum_px_vdx(p: &Pos, v: &Vel, acc: &Cell<i32>) {
+    acc.set(acc.get() + p.x + v.dx);
+}
+
+fn sum_px_vdx_batch(ps: Slice<Pos>, vs: Slice<Vel>, acc: &Cell<i32>) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        acc.set(acc.get() + ps[i].x + vs[i].dx);
+        i += 1;
+    }
+}
+
+fn ent_inc_destroy(e: Entity, p: &mut Pos, c: &mut Commands) {
+    p.x += 1;
+    if (p.x > 6) {
+        match c.destroy(e) {
+            ok() => {},
+            err(_) => {
+                assert(false, "cmds.destroy failed");
+            }
+        }
+    }
+}
+
+fn ent_dec_destroy_batch(es: Slice<Entity>, ps: SliceMut<Pos>, c: &mut Commands) {
+    var i: usize = 0;
+    while (i < es.len()) {
+        ps[i].x -= 1;
+        if (ps[i].x > 6) {
+            match c.destroy(es[i]) {
+                ok() => {},
+                err(_) => {
+                    assert(false, "batch cmds.destroy failed");
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn ent_step_destroy(e: Entity, p: &mut Pos, v: &Vel, c: &mut Commands) {
+    p.x += v.dx;
+    if (p.x >= 11) {
+        match c.destroy(e) {
+            ok() => {},
+            err(_) => {
+                assert(false, "wre cmds.destroy failed");
+            }
+        }
+    }
+}
+
+fn ent_unstep_destroy_batch(
+    es: Slice<Entity>,
+    ps: SliceMut<Pos>,
+    vs: Slice<Vel>,
+    c: &mut Commands
+) {
+    var i: usize = 0;
+    while (i < es.len()) {
+        if (ps[i].x >= 11) {
+            match c.destroy(es[i]) {
+                ok() => {},
+                err(_) => {
+                    assert(false, "wre batch cmds.destroy failed");
+                }
+            }
+        }
+        ps[i].x -= vs[i].dx;
+        i += 1;
+    }
+}
+
+fn noop_read_pos(_p: &Pos, _u: &i32) {}
+
+fn noop_read_vel(_v: &Vel, _u: &i32) {}
+
+fn noop_write_pos(_p: &mut Pos, _u: &i32) {}
+
+fn noop_batch_pv(_ps: Slice<Pos>, _vs: Slice<Vel>, _u: &i32) {}
+
+struct SumPair {
+    x: Cell<i32>;
+    y: Cell<i32>;
+}
+
+type StepFn = fn(&mut Pos, &Vel, &i32);
+type UnstepBatchFn = fn(SliceMut<Pos>, Slice<Vel>, &i32);
+type SumPosFn = fn(&Pos, &SumPair);
+type SumPosBatchFn = fn(Slice<Pos>, &SumPair);
+type AddXFn = fn(&mut Pos, &i32);
+type SubXBatchFn = fn(SliceMut<Pos>, &i32);
+type SumPairFn = fn(&Pos, &Pos, &Cell<i32>);
+type SumPairBatchFn = fn(Slice<Pos>, Slice<Pos>, &Cell<i32>);
+type SumPvFn = fn(&Pos, &Vel, &Cell<i32>);
+type SumPvBatchFn = fn(Slice<Pos>, Slice<Vel>, &Cell<i32>);
+type EntPosCmdFn = fn(Entity, &mut Pos, &mut Commands);
+type EntPosBatchCmdFn = fn(Slice<Entity>, SliceMut<Pos>, &mut Commands);
+type EntPvCmdFn = fn(Entity, &mut Pos, &Vel, &mut Commands);
+type EntPvBatchCmdFn = fn(Slice<Entity>, SliceMut<Pos>, Slice<Vel>, &mut Commands);
+type ReadPosFn = fn(&Pos, &i32);
+type ReadVelFn = fn(&Vel, &i32);
+type WritePosFn = fn(&mut Pos, &i32);
+type BatchPvFn = fn(Slice<Pos>, Slice<Vel>, &i32);
+
+test "prepare empty world populate refresh and row vs batch equivalence" {
+    var reg = TypeRegistry.new();
+    var dir = EntityDirectory.new();
+    let wid = dir.world_id();
+    let wgen: u64 = 1;
+    var catalog = ArchetypeCatalog.with_forced_block_capacity(2);
+    var counters = WorldCounters.new();
+
+    // Prepare plans on an empty catalog.
+    var wr_plan = match prepare_write_read<Pos, Vel>(wid, wgen, &mut reg) {
+        ok(p) => move p,
+        err(_) => {
+            assert(false, "prepare_write_read failed");
+            return;
+        }
+    };
+    var r_plan = match prepare_read<Pos>(wid, wgen, &mut reg) {
+        ok(p) => move p,
+        err(_) => {
+            assert(false, "prepare_read failed");
+            return;
+        }
+    };
+    var w_plan = match prepare_write<Pos>(wid, wgen, &mut reg) {
+        ok(p) => move p,
+        err(_) => {
+            assert(false, "prepare_write failed");
+            return;
+        }
+    };
+    var rr_same_plan = match prepare_read_read<Pos, Pos>(wid, wgen, &mut reg) {
+        ok(p) => move p,
+        err(_) => {
+            assert(false, "prepare_read_read<Pos, Pos> failed");
+            return;
+        }
+    };
+    var rr_diff_plan = match prepare_read_read<Pos, Vel>(wid, wgen, &mut reg) {
+        ok(p) => move p,
+        err(_) => {
+            assert(false, "prepare_read_read<Pos, Vel> failed");
+            return;
+        }
+    };
+    match add_require_tag<Active>(&mut wr_plan, &mut reg) {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_require_tag failed");
+            return;
+        }
+    }
+    match add_exclude_tag<Frozen>(&mut wr_plan, &mut reg) {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_exclude_tag failed");
+            return;
+        }
+    }
+    match add_require<Vel>(&mut r_plan, &mut reg) {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_require failed");
+            return;
+        }
+    }
+    match add_exclude<Extra>(&mut r_plan, &mut reg) {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_exclude failed");
+            return;
+        }
+    }
+
+    // Run on empty catalog first.
+    let dt: i32 = 2;
+    match exec_write_read<
+        Pos,
+        Vel,
+        i32,
+        StepFn
+    >(wid, wgen, &reg, &mut catalog, &mut wr_plan, &dt, step_pos_vel, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "empty exec_write_read failed");
+            return;
+        }
+    }
+    assert(counters.cache_refreshes == 1);
+    assert(counters.matched_layouts == 0);
+    assert(counters.visited_blocks == 0);
+    assert(counters.visited_rows == 0);
+
+    // Steady-state rerun on unchanged catalog must NOT increment cache_refreshes.
+    match exec_write_read<
+        Pos,
+        Vel,
+        i32,
+        StepFn
+    >(wid, wgen, &reg, &mut catalog, &mut wr_plan, &dt, step_pos_vel, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "steady empty exec_write_read failed");
+            return;
+        }
+    }
+    assert(counters.cache_refreshes == 1);
+
+    let pos_id = must_lookup<Pos>(&reg);
+    let vel_id = must_lookup<Vel>(&reg);
+    let extra_id = must_lookup<Extra>(&reg);
+    let active_id = must_lookup<Active>(&reg);
+    let frozen_id = must_lookup<Frozen>(&reg);
+
+    // Archetype 0: {Pos, Vel, Active} -> matches wr_plan, r_plan, w_plan, rr_*.
+    let sig_a_raw: u32[3] = [pos_id.raw, vel_id.raw, active_id.raw];
+    let arch_a = match catalog.get_or_create(must_sig(&sig_a_raw), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create arch_a failed");
+            return;
+        }
+    };
+    // Archetype 1: {Pos, Vel, Active, Frozen} -> excluded by Frozen on wr_plan.
+    let sig_b_raw: u32[4] = [pos_id.raw, vel_id.raw, active_id.raw, frozen_id.raw];
+    let arch_b = match catalog.get_or_create(must_sig(&sig_b_raw), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create arch_b failed");
+            return;
+        }
+    };
+
+    spawn_pv(
+        &mut catalog,
+        &reg,
+        &mut dir,
+        arch_a,
+        pos_id,
+        vel_id,
+        Pos { x: 1, y: 2 },
+        Vel { dx: 3, dy: 4 }
+    );
+    spawn_pv(
+        &mut catalog,
+        &reg,
+        &mut dir,
+        arch_a,
+        pos_id,
+        vel_id,
+        Pos { x: 10, y: 20 },
+        Vel { dx: 5, dy: 6 }
+    );
+    spawn_pv(
+        &mut catalog,
+        &reg,
+        &mut dir,
+        arch_a,
+        pos_id,
+        vel_id,
+        Pos { x: 100, y: 200 },
+        Vel { dx: 1, dy: 2 }
+    );
+    spawn_pv(
+        &mut catalog,
+        &reg,
+        &mut dir,
+        arch_b,
+        pos_id,
+        vel_id,
+        Pos { x: 9, y: 9 },
+        Vel { dx: 7, dy: 7 }
+    );
+
+    // Row execution refreshes wr_plan once (scanning 0..2).
+    match exec_write_read<
+        Pos,
+        Vel,
+        i32,
+        StepFn
+    >(wid, wgen, &reg, &mut catalog, &mut wr_plan, &dt, step_pos_vel, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "row exec_write_read failed");
+            return;
+        }
+    }
+    assert(counters.cache_refreshes == 2);
+    assert(counters.matched_layouts == 1);
+    assert(counters.visited_blocks == 2);
+    assert(counters.visited_rows == 3);
+
+    // Batch execution on unchanged catalog must NOT refresh again.
+    match exec_batches_write_read<
+        Pos,
+        Vel,
+        i32,
+        UnstepBatchFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &mut catalog,
+        &mut wr_plan,
+        &dt,
+        unstep_pos_vel_batch,
+        &mut counters
+    ) {
+        ok() => {},
+        err(_) => {
+            assert(false, "batch exec_batches_write_read failed");
+            return;
+        }
+    }
+    assert(counters.cache_refreshes == 2);
+    assert(counters.matched_layouts == 2);
+    assert(counters.visited_blocks == 4);
+    assert(counters.visited_rows == 6);
+
+    // Verify Pos restored to exact originals after +dt then -dt.
+    let pair_sums = SumPair { x: Cell<i32>.new(0), y: Cell<i32>.new(0) };
+    match exec_read<
+        Pos,
+        SumPair,
+        SumPosFn
+    >(wid, wgen, &reg, &catalog, &mut r_plan, &pair_sums, sum_pos, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_read failed");
+            return;
+        }
+    }
+    assert(pair_sums.x.get() == 120);
+    assert(pair_sums.y.get() == 231);
+
+    let bpair = SumPair { x: Cell<i32>.new(0), y: Cell<i32>.new(0) };
+    match exec_batches_read<
+        Pos,
+        SumPair,
+        SumPosBatchFn
+    >(wid, wgen, &reg, &catalog, &mut r_plan, &bpair, sum_pos_batch, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_batches_read failed");
+            return;
+        }
+    }
+    assert(bpair.x.get() == pair_sums.x.get());
+    assert(bpair.y.get() == pair_sums.y.get());
+
+    // exec_write and exec_batches_write cancel out.
+    let delta: i32 = 5;
+    match exec_write<
+        Pos,
+        i32,
+        AddXFn
+    >(wid, wgen, &reg, &mut catalog, &mut w_plan, &delta, add_x, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_write failed");
+            return;
+        }
+    }
+    match exec_batches_write<
+        Pos,
+        i32,
+        SubXBatchFn
+    >(wid, wgen, &reg, &mut catalog, &mut w_plan, &delta, sub_x_batch, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_batches_write failed");
+            return;
+        }
+    }
+
+    // exec_read_read<Pos, Pos> (aliased shared reads allowed) vs batch version.
+    let s1 = Cell<i32>.new(0);
+    let s2 = Cell<i32>.new(0);
+    match exec_read_read<
+        Pos,
+        Pos,
+        Cell<i32>,
+        SumPairFn
+    >(wid, wgen, &reg, &catalog, &mut rr_same_plan, &s1, sum_xy_pair, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_read_read<Pos, Pos> failed");
+            return;
+        }
+    }
+    match exec_batches_read_read<
+        Pos,
+        Pos,
+        Cell<i32>,
+        SumPairBatchFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &catalog,
+        &mut rr_same_plan,
+        &s2,
+        sum_xy_pair_batch,
+        &mut counters
+    ) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_batches_read_read<Pos, Pos> failed");
+            return;
+        }
+    }
+    assert(s1.get() == 351);
+    assert(s2.get() == s1.get());
+
+    // exec_read_read<Pos, Vel> vs batch.
+    let d1 = Cell<i32>.new(0);
+    let d2 = Cell<i32>.new(0);
+    match exec_read_read<
+        Pos,
+        Vel,
+        Cell<i32>,
+        SumPvFn
+    >(wid, wgen, &reg, &catalog, &mut rr_diff_plan, &d1, sum_px_vdx, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_read_read<Pos, Vel> failed");
+            return;
+        }
+    }
+    match exec_batches_read_read<
+        Pos,
+        Vel,
+        Cell<i32>,
+        SumPvBatchFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &catalog,
+        &mut rr_diff_plan,
+        &d2,
+        sum_px_vdx_batch,
+        &mut counters
+    ) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_batches_read_read<Pos, Vel> failed");
+            return;
+        }
+    }
+    assert(d1.get() == d2.get());
+
+    // Add archetype 2: {Pos, Vel, Extra, Active}.
+    // r_plan excludes Extra so it must ignore arch_c, while wr_plan includes it incrementally!
+    let prev_wr_refreshes = counters.cache_refreshes;
+    let sig_c_raw: u32[4] = [pos_id.raw, vel_id.raw, extra_id.raw, active_id.raw];
+    let arch_c = match catalog.get_or_create(must_sig(&sig_c_raw), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create arch_c failed");
+            return;
+        }
+    };
+    spawn_pve(
+        &mut catalog,
+        &mut dir,
+        arch_c,
+        pos_id,
+        vel_id,
+        extra_id,
+        Pos { x: 50, y: 60 },
+        Vel { dx: 2, dy: 3 },
+        Extra { tag_val: 77 }
+    );
+
+    assert(wr_plan.last_catalog_len() == 2);
+    assert(catalog.len() == 3);
+    match refresh_plan(wid, wgen, &catalog, &mut wr_plan, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "incremental refresh_plan failed");
+            return;
+        }
+    }
+    assert(counters.cache_refreshes == prev_wr_refreshes + 1);
+    assert(wr_plan.last_catalog_len() == 3);
+    assert(wr_plan.bindings().len() == 2);
+    assert(wr_plan.bindings()[0].archetype_id == arch_a);
+    assert(wr_plan.bindings()[1].archetype_id == arch_c);
+
+    // Calling refresh_plan again with no new archetypes does NOT increment cache_refreshes.
+    match refresh_plan(wid, wgen, &catalog, &mut wr_plan, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "no-op refresh_plan failed");
+            return;
+        }
+    }
+    assert(counters.cache_refreshes == prev_wr_refreshes + 1);
+
+    // r_plan excludes Extra so its binding count stays 2 (arch_a and arch_b).
+    match refresh_plan(wid, wgen, &catalog, &mut r_plan, &mut counters) {
+        ok() => {},
+        err(_) => {
+            assert(false, "r_plan incremental refresh failed");
+            return;
+        }
+    }
+    assert(r_plan.bindings().len() == 2);
+    assert(r_plan.last_catalog_len() == 3);
+}
+
+test "entity adapters with mutable commands context" {
+    var reg = TypeRegistry.new();
+    var dir = EntityDirectory.new();
+    let wid = dir.world_id();
+    let wgen: u64 = 3;
+    var catalog = ArchetypeCatalog.with_forced_block_capacity(2);
+    var counters = WorldCounters.new();
+
+    var we_plan = match prepare_write_entity<Pos>(wid, wgen, &mut reg) {
+        ok(p) => move p,
+        err(_) => {
+            assert(false, "prepare_write_entity failed");
+            return;
+        }
+    };
+    var wre_plan = match prepare_write_read_entity<Pos, Vel>(wid, wgen, &mut reg) {
+        ok(p) => move p,
+        err(_) => {
+            assert(false, "prepare_write_read_entity failed");
+            return;
+        }
+    };
+
+    let pos_id = must_lookup<Pos>(&reg);
+    let vel_id = must_lookup<Vel>(&reg);
+    let raw: u32[2] = [pos_id.raw, vel_id.raw];
+    let arch_id = match catalog.get_or_create(must_sig(&raw), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create arch failed");
+            return;
+        }
+    };
+    spawn_pv(
+        &mut catalog,
+        &reg,
+        &mut dir,
+        arch_id,
+        pos_id,
+        vel_id,
+        Pos { x: 1, y: 0 },
+        Vel { dx: 10, dy: 0 }
+    );
+    spawn_pv(
+        &mut catalog,
+        &reg,
+        &mut dir,
+        arch_id,
+        pos_id,
+        vel_id,
+        Pos { x: 5, y: 0 },
+        Vel { dx: 2, dy: 0 }
+    );
+    spawn_pv(
+        &mut catalog,
+        &reg,
+        &mut dir,
+        arch_id,
+        pos_id,
+        vel_id,
+        Pos { x: 9, y: 0 },
+        Vel { dx: 3, dy: 0 }
+    );
+
+    var cmds = Commands.new(wid);
+    match exec_write_entity<
+        Pos,
+        Commands,
+        EntPosCmdFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &mut catalog,
+        &mut we_plan,
+        &mut cmds,
+        ent_inc_destroy,
+        &mut counters
+    ) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_write_entity failed");
+            return;
+        }
+    }
+    assert(cmds.len() == 1);
+
+    var cmds_batch = Commands.new(wid);
+    match exec_batches_write_entity<
+        Pos,
+        Commands,
+        EntPosBatchCmdFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &mut catalog,
+        &mut we_plan,
+        &mut cmds_batch,
+        ent_dec_destroy_batch,
+        &mut counters
+    ) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_batches_write_entity failed");
+            return;
+        }
+    }
+    assert(cmds_batch.len() == 1);
+
+    var cmds_wre = Commands.new(wid);
+    match exec_write_read_entity<
+        Pos,
+        Vel,
+        Commands,
+        EntPvCmdFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &mut catalog,
+        &mut wre_plan,
+        &mut cmds_wre,
+        ent_step_destroy,
+        &mut counters
+    ) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_write_read_entity failed");
+            return;
+        }
+    }
+    assert(cmds_wre.len() == 2);
+
+    var cmds_wre_batch = Commands.new(wid);
+    match exec_batches_write_read_entity<
+        Pos,
+        Vel,
+        Commands,
+        EntPvBatchCmdFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &mut catalog,
+        &mut wre_plan,
+        &mut cmds_wre_batch,
+        ent_unstep_destroy_batch,
+        &mut counters
+    ) {
+        ok() => {},
+        err(_) => {
+            assert(false, "exec_batches_write_read_entity failed");
+            return;
+        }
+    }
+    assert(cmds_wre_batch.len() == 2);
+}
+
+test "query exec validation rejects aliasing wrong world stale gen and mismatches" {
+    var reg = TypeRegistry.new();
+    let wid: u64 = 10;
+    let wgen: u64 = 2;
+    var catalog = ArchetypeCatalog.with_forced_block_capacity(4);
+    var counters = WorldCounters.new();
+
+    // Aliased write/read rejected with conflicting_access.
+    match prepare_write_read<Pos, Pos>(wid, wgen, &mut reg) {
+        ok(_) => {
+            assert(false, "prepare_write_read<Pos, Pos> must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.conflicting_access);
+        }
+    }
+    match prepare_write_read_entity<Pos, Pos>(wid, wgen, &mut reg) {
+        ok(_) => {
+            assert(false, "prepare_write_read_entity<Pos, Pos> must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.conflicting_access);
+        }
+    }
+
+    var r_plan = match prepare_read<Pos>(wid, wgen, &mut reg) {
+        ok(p) => move p,
+        err(_) => {
+            assert(false, "prepare_read failed");
+            return;
+        }
+    };
+    let _vel_id = match reg.register_data<Vel>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register Vel failed");
+            return;
+        }
+    };
+
+    // Wrong world rejected.
+    let unit: i32 = 0;
+    match exec_read<
+        Pos,
+        i32,
+        ReadPosFn
+    >(99, wgen, &reg, &catalog, &mut r_plan, &unit, noop_read_pos, &mut counters) {
+        ok() => {
+            assert(false, "foreign world must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.wrong_world);
+        }
+    }
+
+    // Stale generation rejected.
+    match exec_read<
+        Pos,
+        i32,
+        ReadPosFn
+    >(
+        wid,
+        wgen + 1,
+        &reg,
+        &catalog,
+        &mut r_plan,
+        &unit,
+        noop_read_pos,
+        &mut counters
+    ) {
+        ok() => {
+            assert(false, "stale generation must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan);
+        }
+    }
+
+    // Mismatched component type rejected with invalid_plan.
+    match exec_read<
+        Vel,
+        i32,
+        ReadVelFn
+    >(wid, wgen, &reg, &catalog, &mut r_plan, &unit, noop_read_vel, &mut counters) {
+        ok() => {
+            assert(false, "mismatched type must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan);
+        }
+    }
+
+    // Mismatched access mode (read plan run with write adapter) rejected with invalid_plan.
+    match exec_write<
+        Pos,
+        i32,
+        WritePosFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &mut catalog,
+        &mut r_plan,
+        &unit,
+        noop_write_pos,
+        &mut counters
+    ) {
+        ok() => {
+            assert(false, "mismatched access mode must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan);
+        }
+    }
+
+    // Mismatched arity rejected with invalid_plan.
+    match exec_batches_read_read<
+        Pos,
+        Vel,
+        i32,
+        BatchPvFn
+    >(wid, wgen, &reg, &catalog, &mut r_plan, &unit, noop_batch_pv, &mut counters) {
+        ok() => {
+            assert(false, "mismatched arity must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan);
+        }
+    }
+
+    // Two entity terms (both component_id == 0) must fail kind validation with invalid_plan,
+    // not conflicting_access.
+    var ee_terms = QueryTerms.new();
+    match ee_terms.add_entity() {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_entity failed");
+            return;
+        }
+    }
+    match ee_terms.add_entity() {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_entity failed");
+            return;
+        }
+    }
+    var ee_plan = PreparedQuery.new(wid, wgen, move ee_terms);
+    match exec_write_read<
+        Pos,
+        Vel,
+        i32,
+        StepFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &mut catalog,
+        &mut ee_plan,
+        &unit,
+        step_pos_vel,
+        &mut counters
+    ) {
+        ok() => {
+            assert(false, "entity/entity plan must fail exec_write_read");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan);
+        }
+    }
+
+    var eee_terms = QueryTerms.new();
+    match eee_terms.add_entity() {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_entity failed");
+            return;
+        }
+    }
+    match eee_terms.add_entity() {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_entity failed");
+            return;
+        }
+    }
+    match eee_terms.add_entity() {
+        ok() => {},
+        err(_) => {
+            assert(false, "add_entity failed");
+            return;
+        }
+    }
+    var eee_plan = PreparedQuery.new(wid, wgen, move eee_terms);
+    var cmds_bad = Commands.new(wid);
+    match exec_write_read_entity<
+        Pos,
+        Vel,
+        Commands,
+        EntPvCmdFn
+    >(
+        wid,
+        wgen,
+        &reg,
+        &mut catalog,
+        &mut eee_plan,
+        &mut cmds_bad,
+        ent_step_destroy,
+        &mut counters
+    ) {
+        ok() => {
+            assert(false, "entity/entity/entity plan must fail exec_write_read_entity");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan);
+        }
+    }
+    assert(counters.cache_refreshes == 0);
+}
