@@ -1,0 +1,2 @@
+/// Spindle: Native Entity Component System for Agni.
+module spindle;
