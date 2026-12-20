@@ -1,0 +1,708 @@
+/// Type-erased dense column operations backed by `ArrayList<T>`.
+module storage::column;
+
+import error::EcsError;
+import std::any::Any;
+import std::collection::ArrayList;
+import std::memory::core::AllocError;
+
+/// Function-pointer vtable for operating on a type-erased `ArrayList<T>` column.
+pub struct ColumnOps impl Copy {
+    /// Allocates an empty column with reserved capacity for `cap` rows.
+    pub create: fn(usize): Result<Any, AllocError>;
+    /// Reserves room for at least `additional` more rows in the column.
+    pub reserve: fn(&mut Any, usize): Result<void, AllocError>;
+    /// Moves `row` from `src` to the end of `dst` via swap-remove.
+    ///
+    /// Validates both downcasts, `row < src.len()`, and `dst.len() < dst.capacity()`
+    /// before mutating either column; returns `false` leaving both untouched on mismatch.
+    pub transfer_row: fn(&mut Any, &mut Any, usize): bool;
+    /// Swap-removes `row` from the column and drops the removed element.
+    pub swap_remove_drop: fn(&mut Any, usize): bool;
+    /// Returns the number of initialized rows, or `0` on type mismatch.
+    pub len: fn(&Any): usize;
+    /// Returns the allocated row capacity, or `0` on type mismatch.
+    pub capacity: fn(&Any): usize;
+    /// Drops all initialized rows while retaining allocated capacity.
+    pub clear: fn(&mut Any);
+    /// Appends a type-erased `T` value into pre-reserved column capacity.
+    pub push_any: fn(&mut Any, Any): Result<void, EcsError>;
+    /// Replaces the element at `row` with a type-erased `T`, dropping the old value once.
+    pub replace_any: fn(&mut Any, usize, Any): Result<void, EcsError>;
+}
+
+fn col_create<T: Owned>(cap: usize): Result<Any, AllocError> {
+    match ArrayList<T>.try_with_capacity(cap) {
+        ok(list) => {
+            return ok(Any.new<ArrayList<T>>(move list));
+        }
+        err(e) => {
+            return err(e);
+        }
+    }
+}
+
+fn col_reserve<T: Owned>(col: &mut Any, additional: usize): Result<void, AllocError> {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        return list.try_reserve(additional);
+    }
+    return err(AllocError.invalid_layout);
+}
+
+fn col_transfer_row<T: Owned>(src: &mut Any, dst: &mut Any, row: usize): bool {
+    if let src_list = src.downcast_mut<ArrayList<T>>() {
+        if let dst_list = dst.downcast_mut<ArrayList<T>>() {
+            if (row >= src_list.len()) {
+                return false;
+            }
+            if (dst_list.len() >= dst_list.capacity()) {
+                return false;
+            }
+            let moved = src_list.swap_remove(row);
+            dst_list.push_within_capacity(move moved);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn col_swap_remove_drop<T: Owned>(col: &mut Any, row: usize): bool {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        if (row >= list.len()) {
+            return false;
+        }
+        discard list.swap_remove(row);
+        return true;
+    }
+    return false;
+}
+
+fn col_len<T: Owned>(col: &Any): usize {
+    if let list = col.downcast_ref<ArrayList<T>>() {
+        return list.len();
+    }
+    return 0;
+}
+
+fn col_capacity<T: Owned>(col: &Any): usize {
+    if let list = col.downcast_ref<ArrayList<T>>() {
+        return list.capacity();
+    }
+    return 0;
+}
+
+fn col_clear<T: Owned>(col: &mut Any) {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        list.clear();
+    }
+}
+
+fn col_push_any<T: Owned>(col: &mut Any, value: Any): Result<void, EcsError> {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        if (!value.is<T>()) {
+            return err(EcsError.unsupported_storage);
+        }
+        if (list.len() >= list.capacity()) {
+            return err(EcsError.capacity_overflow);
+        }
+        match (move value).try_downcast<T>() {
+            ok(typed) => {
+                list.push_within_capacity(move typed);
+                return ok();
+            }
+            err(_) => {
+                return err(EcsError.unsupported_storage);
+            }
+        }
+    }
+    return err(EcsError.unsupported_storage);
+}
+
+fn col_replace_any<T: Owned>(col: &mut Any, row: usize, value: Any): Result<void, EcsError> {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        if (!value.is<T>()) {
+            return err(EcsError.unsupported_storage);
+        }
+        if (row >= list.len()) {
+            return err(EcsError.capacity_overflow);
+        }
+        match (move value).try_downcast<T>() {
+            ok(typed) => {
+                list[row] = move typed;
+                return ok();
+            }
+            err(_) => {
+                return err(EcsError.unsupported_storage);
+            }
+        }
+    }
+    return err(EcsError.unsupported_storage);
+}
+
+fn tag_create(_cap: usize): Result<Any, AllocError> {
+    return ok(Any.new<u8>(0));
+}
+
+fn tag_reserve(_col: &mut Any, _additional: usize): Result<void, AllocError> {
+    return ok();
+}
+
+fn tag_transfer_row(_src: &mut Any, _dst: &mut Any, _row: usize): bool {
+    return true;
+}
+
+fn tag_swap_remove_drop(_col: &mut Any, _row: usize): bool {
+    return true;
+}
+
+fn tag_len(_col: &Any): usize {
+    return 0;
+}
+
+fn tag_capacity(_col: &Any): usize {
+    return 0;
+}
+
+fn tag_clear(_col: &mut Any) {}
+
+fn tag_push_any(_col: &mut Any, _value: Any): Result<void, EcsError> {
+    return err(EcsError.unsupported_storage);
+}
+
+fn tag_replace_any(_col: &mut Any, _row: usize, _value: Any): Result<void, EcsError> {
+    return err(EcsError.unsupported_storage);
+}
+
+/// Constructs a `ColumnOps` vtable for dense data component type `T`.
+pub fn make_column_ops<T: Owned>(): ColumnOps {
+    return ColumnOps {
+        create: col_create<T>,
+        reserve: col_reserve<T>,
+        transfer_row: col_transfer_row<T>,
+        swap_remove_drop: col_swap_remove_drop<T>,
+        len: col_len<T>,
+        capacity: col_capacity<T>,
+        clear: col_clear<T>,
+        push_any: col_push_any<T>,
+        replace_any: col_replace_any<T>,
+    };
+}
+
+/// Constructs safe no-op `ColumnOps` for zero-sized presence-only tag components.
+pub fn make_tag_ops(): ColumnOps {
+    return ColumnOps {
+        create: tag_create,
+        reserve: tag_reserve,
+        transfer_row: tag_transfer_row,
+        swap_remove_drop: tag_swap_remove_drop,
+        len: tag_len,
+        capacity: tag_capacity,
+        clear: tag_clear,
+        push_any: tag_push_any,
+        replace_any: tag_replace_any,
+    };
+}
+
+/// Appends `value` into a type-erased `ArrayList<T>` column without allocating.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime type does not match `ArrayList<T>`.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Column has no remaining reserved capacity.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn push_typed<T: Owned>(col: &mut Any, value: T) fails EcsError {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        if (list.len() >= list.capacity()) {
+            return err(EcsError.capacity_overflow);
+        }
+        list.push_within_capacity(move value);
+        return ok();
+    }
+    return err(EcsError.unsupported_storage);
+}
+
+/// Replaces row `row` in a type-erased `ArrayList<T>` column, dropping the previous value once.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Column runtime type does not match `ArrayList<T>`.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow `row` is out of bounds for the column length.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn replace_typed<T: Owned>(col: &mut Any, row: usize, value: T) fails EcsError {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        if (row >= list.len()) {
+            return err(EcsError.capacity_overflow);
+        }
+        list[row] = move value;
+        return ok();
+    }
+    return err(EcsError.unsupported_storage);
+}
+
+/// Returns a shared slice view of column elements when runtime type matches `ArrayList<T>`.
+pub fn column_slice<T: Owned>(col: &Any): Slice<T>? {
+    if let list = col.downcast_ref<ArrayList<T>>() {
+        return list.as_slice();
+    }
+    return null;
+}
+
+/// Returns an exclusive slice view of column elements when runtime type matches `ArrayList<T>`.
+pub fn column_slice_mut<T: Owned>(col: &mut Any): SliceMut<T>? {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        return list.as_mut_slice();
+    }
+    return null;
+}
+
+struct DropItem {
+    id: u32;
+    drops: usize*;
+}
+
+DropItem impl not Copy;
+
+drop fn DropItem(self: &mut DropItem) {
+    /// SAFETY(raw-rw): test owns the pointed-to counter for the full lifetime of `DropItem`.
+    unsafe {
+        let count = (*self.drops) + 1;
+        self.drops.write(count);
+    }
+}
+
+fn is_ok_ecs(r: Result<void, EcsError>): bool {
+    match (r) {
+        ok() => {
+            return true;
+        }
+        err(_) => {
+            return false;
+        }
+    }
+}
+
+fn is_ok_alloc(r: Result<void, AllocError>): bool {
+    match (r) {
+        ok() => {
+            return true;
+        }
+        err(_) => {
+            return false;
+        }
+    }
+}
+
+test "column ops copy push transfer replace clear" {
+    let ops = make_column_ops<i32>();
+    var src = match (ops.create)(4) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create src failed");
+            return;
+        }
+    };
+    var dst = match (ops.create)(2) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create dst failed");
+            return;
+        }
+    };
+    assert(is_ok_ecs((ops.push_any)(&mut src, Any.new<i32>(10))));
+    assert(is_ok_ecs(push_typed<i32>(&mut src, 20)));
+    assert(is_ok_ecs(push_typed<i32>(&mut src, 30)));
+    assert((ops.len)(&src) == 3);
+    assert((ops.capacity)(&src) >= 4);
+
+    assert(is_ok_ecs(replace_typed<i32>(&mut src, 1, 25)));
+    assert(is_ok_ecs((ops.replace_any)(&mut src, 2, Any.new<i32>(35))));
+    assert((ops.transfer_row)(&mut src, &mut dst, 0));
+    assert((ops.len)(&src) == 2);
+    assert((ops.len)(&dst) == 1);
+
+    if let sv = column_slice<i32>(&src) {
+        assert(sv.len() == 2);
+        assert(sv[0] == 35);
+        assert(sv[1] == 25);
+    } else {
+        assert(false, "expected src slice");
+    }
+
+    if let dv = column_slice_mut<i32>(&mut dst) {
+        assert(dv.len() == 1);
+        assert(dv[0] == 10);
+        dv[0] = 99;
+    } else {
+        assert(false, "expected dst slice mut");
+    }
+
+    if let dv = column_slice<i32>(&dst) {
+        assert(dv[0] == 99);
+    } else {
+        assert(false, "expected dst slice");
+    }
+
+    assert((ops.swap_remove_drop)(&mut src, 0));
+    assert((ops.len)(&src) == 1);
+    (ops.clear)(&mut src);
+    assert((ops.len)(&src) == 0);
+}
+
+test "column ops mismatch and bounds leave columns untouched" {
+    let i32_ops = make_column_ops<i32>();
+    let u32_ops = make_column_ops<u32>();
+
+    var src = match (i32_ops.create)(4) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create src failed");
+            return;
+        }
+    };
+    var wrong_dst = match (u32_ops.create)(4) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create wrong_dst failed");
+            return;
+        }
+    };
+    var full_dst = match (i32_ops.create)(0) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create full_dst failed");
+            return;
+        }
+    };
+
+    var ok_dst = match (i32_ops.create)(4) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create ok_dst failed");
+            return;
+        }
+    };
+
+    assert(is_ok_ecs(push_typed<i32>(&mut src, 7)));
+    assert(!(i32_ops.transfer_row)(&mut src, &mut wrong_dst, 0));
+    assert(!(i32_ops.transfer_row)(&mut src, &mut full_dst, 0));
+    assert(!(i32_ops.transfer_row)(&mut src, &mut ok_dst, 5));
+    assert((i32_ops.len)(&src) == 1);
+    assert((u32_ops.len)(&wrong_dst) == 0);
+    assert((i32_ops.len)(&full_dst) == 0);
+    assert((i32_ops.len)(&ok_dst) == 0);
+
+    match (i32_ops.push_any)(&mut src, Any.new<u32>(9)) {
+        ok() => {
+            assert(false, "expected type mismatch error");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    match (i32_ops.push_any)(&mut full_dst, Any.new<i32>(9)) {
+        ok() => {
+            assert(false, "expected capacity overflow");
+        }
+        err(e) => {
+            assert(e == EcsError.capacity_overflow);
+        }
+    }
+    match (i32_ops.replace_any)(&mut src, 0, Any.new<u32>(9)) {
+        ok() => {
+            assert(false, "expected replace type mismatch");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    match (i32_ops.replace_any)(&mut src, 3, Any.new<i32>(9)) {
+        ok() => {
+            assert(false, "expected replace bounds error");
+        }
+        err(e) => {
+            assert(e == EcsError.capacity_overflow);
+        }
+    }
+    assert(column_slice<u32>(&src) == null);
+    assert(column_slice_mut<u32>(&mut src) == null);
+    assert(!(i32_ops.swap_remove_drop)(&mut src, 9));
+    assert((i32_ops.len)(&src) == 1);
+}
+
+test "column ops non-copy drop counts" {
+    var drops: usize = 0;
+    let ops = make_column_ops<DropItem>();
+    {
+        var src = match (ops.create)(4) {
+            ok(c) => move c,
+            err(_) => {
+                assert(false, "create src failed");
+                return;
+            }
+        };
+        var dst = match (ops.create)(4) {
+            ok(c) => move c,
+            err(_) => {
+                assert(false, "create dst failed");
+                return;
+            }
+        };
+
+        assert(
+            is_ok_ecs(
+                push_typed<DropItem>(&mut src, DropItem { id: 1, drops: &raw mut drops })
+            )
+        );
+        assert(
+            is_ok_ecs(
+                push_typed<DropItem>(&mut src, DropItem { id: 2, drops: &raw mut drops })
+            )
+        );
+        assert(
+            is_ok_ecs(
+                (ops.push_any)(
+                    &mut src,
+                    Any.new<DropItem>(DropItem { id: 3, drops: &raw mut drops })
+                )
+            )
+        );
+        assert(drops == 0);
+
+        // Transfer must move without dropping.
+        assert((ops.transfer_row)(&mut src, &mut dst, 0));
+        assert(drops == 0);
+        assert((ops.len)(&src) == 2);
+        assert((ops.len)(&dst) == 1);
+
+        // Replace drops the overwritten value exactly once.
+        assert(
+            is_ok_ecs(
+                replace_typed<DropItem>(
+                    &mut src,
+                    0,
+                    DropItem { id: 30, drops: &raw mut drops }
+                )
+            )
+        );
+        assert(drops == 1);
+
+        assert(
+            is_ok_ecs(
+                (ops.replace_any)(
+                    &mut src,
+                    1,
+                    Any.new<DropItem>(DropItem { id: 20, drops: &raw mut drops })
+                )
+            )
+        );
+        assert(drops == 2);
+
+        // swap_remove_drop drops exactly once.
+        assert((ops.swap_remove_drop)(&mut src, 0));
+        assert(drops == 3);
+
+        // Remaining: 1 in src, 1 in dst.
+    }
+    assert(drops == 5);
+}
+
+test "column ops non-copy error paths drop once" {
+    var drops: usize = 0;
+    let i32_ops = make_column_ops<i32>();
+    let drop_ops = make_column_ops<DropItem>();
+    let tag_ops = make_tag_ops();
+
+    var i32_col = match (i32_ops.create)(4) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create i32_col failed");
+            return;
+        }
+    };
+    assert(is_ok_ecs(push_typed<i32>(&mut i32_col, 42)));
+
+    // push_any type mismatch drops rejected value once.
+    match (i32_ops.push_any)(
+        &mut i32_col,
+        Any.new<DropItem>(DropItem { id: 1, drops: &raw mut drops })
+    ) {
+        ok() => {
+            assert(false, "expected mismatch on push_any");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    assert(drops == 1);
+
+    // replace_any type mismatch drops rejected value once and preserves row.
+    match (i32_ops.replace_any)(
+        &mut i32_col,
+        0,
+        Any.new<DropItem>(DropItem { id: 2, drops: &raw mut drops })
+    ) {
+        ok() => {
+            assert(false, "expected mismatch on replace_any");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    assert(drops == 2);
+    if let sv = column_slice<i32>(&i32_col) {
+        assert(sv[0] == 42);
+    } else {
+        assert(false, "expected i32 slice");
+    }
+
+    // push_any capacity overflow drops rejected value once.
+    var full_col = match (drop_ops.create)(0) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create full_col failed");
+            return;
+        }
+    };
+    match (drop_ops.push_any)(
+        &mut full_col,
+        Any.new<DropItem>(DropItem { id: 3, drops: &raw mut drops })
+    ) {
+        ok() => {
+            assert(false, "expected capacity overflow on push_any");
+        }
+        err(e) => {
+            assert(e == EcsError.capacity_overflow);
+        }
+    }
+    assert(drops == 3);
+
+    // replace_any OOB drops rejected value once and leaves existing element live.
+    {
+        var live_col = match (drop_ops.create)(2) {
+            ok(c) => move c,
+            err(_) => {
+                assert(false, "create live_col failed");
+                return;
+            }
+        };
+        assert(
+            is_ok_ecs(
+                push_typed<DropItem>(
+                    &mut live_col,
+                    DropItem { id: 4, drops: &raw mut drops }
+                )
+            )
+        );
+        match (drop_ops.replace_any)(
+            &mut live_col,
+            5,
+            Any.new<DropItem>(DropItem { id: 5, drops: &raw mut drops })
+        ) {
+            ok() => {
+                assert(false, "expected OOB on replace_any");
+            }
+            err(e) => {
+                assert(e == EcsError.capacity_overflow);
+            }
+        }
+        assert(drops == 4);
+        assert((drop_ops.len)(&live_col) == 1);
+    }
+    assert(drops == 5);
+
+    // Tag ops reject push_any/replace_any and drop payload once.
+    var tag_col = match (tag_ops.create)(4) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "create tag_col failed");
+            return;
+        }
+    };
+    match (tag_ops.push_any)(
+        &mut tag_col,
+        Any.new<DropItem>(DropItem { id: 6, drops: &raw mut drops })
+    ) {
+        ok() => {
+            assert(false, "expected tag push_any failure");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    assert(drops == 6);
+    match (tag_ops.replace_any)(
+        &mut tag_col,
+        0,
+        Any.new<DropItem>(DropItem { id: 7, drops: &raw mut drops })
+    ) {
+        ok() => {
+            assert(false, "expected tag replace_any failure");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    assert(drops == 7);
+}
+
+test "tag ops are safe no-ops" {
+    let ops = make_tag_ops();
+    var a = match (ops.create)(8) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "tag create failed");
+            return;
+        }
+    };
+    var b = match (ops.create)(8) {
+        ok(c) => move c,
+        err(_) => {
+            assert(false, "tag create failed");
+            return;
+        }
+    };
+    assert(is_ok_alloc((ops.reserve)(&mut a, 16)));
+    assert((ops.len)(&a) == 0);
+    assert((ops.capacity)(&a) == 0);
+    assert((ops.transfer_row)(&mut a, &mut b, 0));
+    assert((ops.swap_remove_drop)(&mut a, 0));
+    (ops.clear)(&mut a);
+    match (ops.push_any)(&mut a, Any.new<u8>(1)) {
+        ok() => {
+            assert(false, "tag push_any should fail");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    match (ops.replace_any)(&mut a, 0, Any.new<u8>(1)) {
+        ok() => {
+            assert(false, "tag replace_any should fail");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+}

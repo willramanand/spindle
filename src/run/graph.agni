@@ -1,0 +1,1172 @@
+/// Pure deterministic serial phase scheduler and dependency graph validator.
+module run::graph;
+
+import error::EcsError;
+import run::diagnostics::PhaseSummary;
+import run::diagnostics::ScheduleInspection;
+import run::diagnostics::SystemSummary;
+import std::collection::ArrayList;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+
+const MAX_U32_INDEX: usize = 4294967295;
+
+/// Opaque identifier referencing a registered phase in a `ScheduleGraph`.
+pub struct PhaseId impl ops::Eq, Copy, Plain {
+    /// Zero-based phase registration ordinal.
+    pub raw: u32;
+}
+
+/// Compares two `PhaseId` values for equality.
+pub fn PhaseId.eq(self: &Self, other: &Self): bool {
+    return self.raw == other.raw;
+}
+
+/// Opaque identifier referencing a registered system in a `ScheduleGraph`.
+pub struct SystemId impl ops::Eq, Copy, Plain {
+    /// Zero-based system registration ordinal.
+    pub raw: u32;
+}
+
+/// Compares two `SystemId` values for equality.
+pub fn SystemId.eq(self: &Self, other: &Self): bool {
+    return self.raw == other.raw;
+}
+
+/// Declarative specification of a system registered into a `ScheduleGraph`.
+pub struct SystemDecl {
+    /// Assigned system identifier (populated by `ScheduleGraph.add_system`).
+    pub id: SystemId;
+    /// Unique human-readable system name.
+    pub name: String;
+    /// Phase in which this system executes.
+    pub phase: PhaseId;
+    /// Component type IDs read by this system.
+    pub read_components: ArrayList<u32>;
+    /// Component type IDs written by this system.
+    pub write_components: ArrayList<u32>;
+    /// Resource type IDs read by this system.
+    pub read_resources: ArrayList<u32>;
+    /// Resource type IDs written by this system.
+    pub write_resources: ArrayList<u32>;
+    /// Whether this system records deferred commands requiring a barrier.
+    pub uses_commands: bool;
+    /// Whether this system requires exclusive world access.
+    pub is_exclusive: bool;
+    /// Systems that must execute before this system.
+    pub after: ArrayList<SystemId>;
+    /// Systems that must execute after this system.
+    pub before: ArrayList<SystemId>;
+}
+
+/// Declarative specification of a phase registered into a `ScheduleGraph`.
+pub struct PhaseDecl {
+    /// Assigned phase identifier.
+    pub id: PhaseId;
+    /// Unique human-readable phase name.
+    pub name: String;
+    /// Whether a synchronization barrier runs after this phase completes.
+    pub has_barrier_after: bool;
+}
+
+/// Directed ordering constraint between two systems (`from` executes before `to`).
+pub struct DependencyEdge impl ops::Eq, Copy {
+    /// Prerequisite system identifier.
+    pub from: SystemId;
+    /// Dependent system identifier.
+    pub to: SystemId;
+}
+
+/// Compares two `DependencyEdge` values for equality.
+pub fn DependencyEdge.eq(self: &Self, other: &Self): bool {
+    return self.from.raw == other.from.raw && self.to.raw == other.to.raw;
+}
+
+/// Diagnostic recording an unordered conflicting access resolved by deterministic tie-breaking.
+pub struct ConflictDiagnostic impl ops::Eq, Copy {
+    /// Zero-based phase index containing both systems.
+    pub phase_index: u32;
+    /// Lower registration ordinal of the conflicting system pair.
+    pub system_a: u32;
+    /// Higher registration ordinal of the conflicting system pair.
+    pub system_b: u32;
+    /// `true` when the conflict targets a resource ID; `false` for a component ID.
+    pub is_resource: bool;
+    /// Component or resource type identifier involved in the conflict.
+    pub target_id: u32;
+}
+
+/// Compares two `ConflictDiagnostic` records field by field.
+pub fn ConflictDiagnostic.eq(self: &Self, other: &Self): bool {
+    return self.phase_index == other.phase_index && self.system_a == other.system_a &&
+        self.system_b == other.system_b && self.is_resource == other.is_resource &&
+        self.target_id == other.target_id;
+}
+
+/// Validated, deterministically ordered execution plan produced by `ScheduleGraph.compile`.
+pub struct CompiledPlan {
+    /// Per-phase ordered lists of `SystemId.raw` values.
+    pub phase_orders: ArrayList<ArrayList<u32>>;
+    /// Per-phase barrier flags matching phase registration order.
+    pub phase_barriers: ArrayList<bool>;
+    /// Unordered same-phase write conflicts resolved by registration-ordinal tie-breaking.
+    pub tie_break_diagnostics: ArrayList<ConflictDiagnostic>;
+    /// Concrete cycle node IDs when populated for cycle diagnostics.
+    pub cycle_path: ArrayList<u32>;
+}
+
+/// Builds a static `ScheduleInspection` snapshot from this compiled plan and declarations.
+pub fn CompiledPlan.inspect(
+    self: &Self,
+    phases: Slice<PhaseDecl>,
+    systems: Slice<SystemDecl>,
+): ScheduleInspection {
+    var phase_summaries = ArrayList<PhaseSummary>.new();
+    var p: usize = 0;
+    var phase_idx: u32 = 0;
+    while (p < phases.len()) {
+        var warnings: u32 = 0;
+        var d: usize = 0;
+        while (d < self.tie_break_diagnostics.len()) {
+            if (self.tie_break_diagnostics[d].phase_index == phase_idx) {
+                warnings = warnings + 1;
+            }
+            d = d + 1;
+        }
+        var order = ArrayList<u32>.new();
+        if (p < self.phase_orders.len()) {
+            order = self.phase_orders[p].clone();
+        }
+        var barrier = phases[p].has_barrier_after;
+        if (p < self.phase_barriers.len()) {
+            barrier = self.phase_barriers[p];
+        }
+        phase_summaries.push(
+            PhaseSummary {
+                index: phase_idx,
+                name: phases[p].name.clone(),
+                system_order: move order,
+                has_barrier_after: barrier,
+                tie_break_warnings: warnings,
+            }
+        );
+        p = p + 1;
+        phase_idx = phase_idx + 1;
+    }
+
+    var system_summaries = ArrayList<SystemSummary>.new();
+    var s: usize = 0;
+    while (s < systems.len()) {
+        var phase_index = systems[s].phase.raw;
+        var k: usize = 0;
+        var k_idx: u32 = 0;
+        while (k < phases.len()) {
+            if (phases[k].id.raw == systems[s].phase.raw) {
+                phase_index = k_idx;
+                break;
+            }
+            k = k + 1;
+            k_idx = k_idx + 1;
+        }
+        system_summaries.push(
+            SystemSummary {
+                id: systems[s].id.raw,
+                name: systems[s].name.clone(),
+                phase_index: phase_index,
+                reads: systems[s].read_components.clone(),
+                writes: systems[s].write_components.clone(),
+                read_resources: systems[s].read_resources.clone(),
+                write_resources: systems[s].write_resources.clone(),
+                uses_commands: systems[s].uses_commands,
+                is_exclusive: systems[s].is_exclusive,
+            }
+        );
+        s = s + 1;
+    }
+
+    return ScheduleInspection { phases: move phase_summaries, systems: move system_summaries, };
+}
+
+/// Mutable builder for phases, systems, and ordering edges prior to compilation.
+pub struct ScheduleGraph {
+    phases: ArrayList<PhaseDecl>;
+    systems: ArrayList<SystemDecl>;
+    next_phase_id: u32;
+    next_system_id: u32;
+}
+
+/// Creates an empty `ScheduleGraph`.
+pub fn ScheduleGraph.new(): Self {
+    return ScheduleGraph {
+        phases: ArrayList<PhaseDecl>.new(),
+        systems: ArrayList<SystemDecl>.new(),
+        next_phase_id: 0,
+        next_system_id: 0,
+    };
+}
+
+/// Registers a new phase at the end of the schedule and returns its `PhaseId`.
+/// @fails invalid_phase A phase with the same name is already registered.
+/// @fails capacity_overflow The number of phases exceeds `u32` capacity.
+pub fn ScheduleGraph.add_phase(
+    self: &mut Self,
+    name: StringView,
+    barrier_after: bool,
+): PhaseId fails EcsError {
+    var i: usize = 0;
+    while (i < self.phases.len()) {
+        if (self.phases[i].name.view() == name) {
+            return err(EcsError.invalid_phase);
+        }
+        i = i + 1;
+    }
+    if (self.phases.len() >= MAX_U32_INDEX) {
+        return err(EcsError.capacity_overflow);
+    }
+    let id = PhaseId { raw: self.next_phase_id };
+    self.next_phase_id = self.next_phase_id + 1;
+    self.phases.push(
+        PhaseDecl { id: id, name: String.from(name), has_barrier_after: barrier_after, }
+    );
+    return ok(id);
+}
+
+fn contains_u32(list: &ArrayList<u32>, value: u32): bool {
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (list[i] == value) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn has_internal_access_conflict(reads: &ArrayList<u32>, writes: &ArrayList<u32>): bool {
+    var i: usize = 0;
+    while (i < writes.len()) {
+        let target = writes[i];
+        var j: usize = i + 1;
+        while (j < writes.len()) {
+            if (writes[j] == target) {
+                return true;
+            }
+            j = j + 1;
+        }
+        if (contains_u32(reads, target)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn contains_edge(edges: &ArrayList<DependencyEdge>, edge: DependencyEdge): bool {
+    var i: usize = 0;
+    while (i < edges.len()) {
+        if (
+            edges[i].from.raw == edge.from.raw && edges[i].to.raw == edge.to.raw
+        ) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn push_unique_edge(edges: &mut ArrayList<DependencyEdge>, from: u32, to: u32) {
+    let edge = DependencyEdge { from: SystemId { raw: from }, to: SystemId { raw: to }, };
+    if (!contains_edge(edges, edge)) {
+        edges.push(edge);
+    }
+}
+
+fn collect_validated_edges(
+    systems: &ArrayList<SystemDecl>
+): ArrayList<DependencyEdge> fails EcsError {
+    let n = systems.len();
+    var edges = ArrayList<DependencyEdge>.new();
+    var i: usize = 0;
+    while (i < n) {
+        let sys_id = systems[i].id.raw;
+        var a: usize = 0;
+        while (a < systems[i].after.len()) {
+            let dep = systems[i].after[a].raw;
+            if ((dep as usize) >= n) {
+                return err(EcsError.unknown_system);
+            }
+            push_unique_edge(&mut edges, dep, sys_id);
+            a = a + 1;
+        }
+        var b: usize = 0;
+        while (b < systems[i].before.len()) {
+            let next = systems[i].before[b].raw;
+            if ((next as usize) >= n) {
+                return err(EcsError.unknown_system);
+            }
+            push_unique_edge(&mut edges, sys_id, next);
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return ok(edges);
+}
+
+fn build_intra_phase_adj(
+    systems: &ArrayList<SystemDecl>,
+    edges: &ArrayList<DependencyEdge>,
+): ArrayList<ArrayList<u32>> {
+    let n = systems.len();
+    var adj = ArrayList<ArrayList<u32>>.new();
+    var i: usize = 0;
+    while (i < n) {
+        adj.push(ArrayList<u32>.new());
+        i = i + 1;
+    }
+    var e: usize = 0;
+    while (e < edges.len()) {
+        let from = edges[e].from.raw;
+        let to = edges[e].to.raw;
+        if (systems[from as usize].phase.raw == systems[to as usize].phase.raw) {
+            adj[from as usize].push(to);
+        }
+        e = e + 1;
+    }
+    return adj;
+}
+
+fn sort_u32_list(list: &mut ArrayList<u32>) {
+    var i: usize = 1;
+    while (i < list.len()) {
+        let key = list[i];
+        var j = i;
+        while (j > 0 && list[j - 1] > key) {
+            list[j] = list[j - 1];
+            j = j - 1;
+        }
+        list[j] = key;
+        i = i + 1;
+    }
+}
+
+fn is_reachable(
+    adj: &ArrayList<ArrayList<u32>>,
+    n: usize,
+    start: u32,
+    target: u32
+): bool {
+    if (start == target) {
+        return true;
+    }
+    var visited = ArrayList<bool>.new();
+    var i: usize = 0;
+    while (i < n) {
+        visited.push(false);
+        i = i + 1;
+    }
+    var queue = ArrayList<u32>.new();
+    visited[start as usize] = true;
+    queue.push(start);
+    var head: usize = 0;
+    while (head < queue.len()) {
+        let cur = queue[head];
+        head = head + 1;
+        let neighbors = &adj[cur as usize];
+        var k: usize = 0;
+        while (k < neighbors.len()) {
+            let nxt = neighbors[k];
+            if (nxt == target) {
+                return true;
+            }
+            if (!visited[nxt as usize]) {
+                visited[nxt as usize] = true;
+                queue.push(nxt);
+            }
+            k = k + 1;
+        }
+    }
+    return false;
+}
+
+fn collect_write_conflicts(
+    diagnostics: &mut ArrayList<ConflictDiagnostic>,
+    phase_index: u32,
+    sys_a: u32,
+    sys_b: u32,
+    is_resource: bool,
+    a_reads: &ArrayList<u32>,
+    a_writes: &ArrayList<u32>,
+    b_reads: &ArrayList<u32>,
+    b_writes: &ArrayList<u32>,
+) {
+    var i: usize = 0;
+    while (i < a_writes.len()) {
+        let target = a_writes[i];
+        if (contains_u32(b_writes, target) || contains_u32(b_reads, target)) {
+            diagnostics.push(
+                ConflictDiagnostic {
+                    phase_index: phase_index,
+                    system_a: sys_a,
+                    system_b: sys_b,
+                    is_resource: is_resource,
+                    target_id: target,
+                }
+            );
+        }
+        i = i + 1;
+    }
+    var j: usize = 0;
+    while (j < b_writes.len()) {
+        let target = b_writes[j];
+        if (contains_u32(a_reads, target)) {
+            diagnostics.push(
+                ConflictDiagnostic {
+                    phase_index: phase_index,
+                    system_a: sys_a,
+                    system_b: sys_b,
+                    is_resource: is_resource,
+                    target_id: target,
+                }
+            );
+        }
+        j = j + 1;
+    }
+}
+
+/// Validates and registers a system declaration, assigning its canonical `SystemId`.
+/// @fails invalid_phase `decl.phase` does not refer to a registered phase.
+/// @fails invalid_plan A system with the same name is already registered.
+/// @fails conflicting_access The system declares overlapping internal write/write or read/write access.
+/// @fails capacity_overflow The number of systems exceeds `u32` capacity.
+pub fn ScheduleGraph.add_system(self: &mut Self, decl: SystemDecl): SystemId fails EcsError {
+    if ((decl.phase.raw as usize) >= self.phases.len()) {
+        return err(EcsError.invalid_phase);
+    }
+    var i: usize = 0;
+    while (i < self.systems.len()) {
+        if (self.systems[i].name.view() == decl.name.view()) {
+            return err(EcsError.invalid_plan);
+        }
+        i = i + 1;
+    }
+    if (has_internal_access_conflict(&decl.read_components, &decl.write_components)) {
+        return err(EcsError.conflicting_access);
+    }
+    if (has_internal_access_conflict(&decl.read_resources, &decl.write_resources)) {
+        return err(EcsError.conflicting_access);
+    }
+    if (self.systems.len() >= MAX_U32_INDEX) {
+        return err(EcsError.capacity_overflow);
+    }
+    let id = SystemId { raw: self.next_system_id };
+    self.next_system_id = self.next_system_id + 1;
+    var stored = move decl;
+    stored.id = id;
+    self.systems.push(move stored);
+    return ok(id);
+}
+
+/// Returns the ordered list of intra-phase node IDs forming a dependency cycle, or an empty list if acyclic.
+pub fn ScheduleGraph.find_cycle_path(self: &Self): ArrayList<u32> {
+    let n = self.systems.len();
+    var adj = ArrayList<ArrayList<u32>>.new();
+    var i: usize = 0;
+    while (i < n) {
+        adj.push(ArrayList<u32>.new());
+        i = i + 1;
+    }
+    var s: usize = 0;
+    while (s < n) {
+        let s_id = self.systems[s].id.raw;
+        let s_phase = self.systems[s].phase.raw;
+        var a: usize = 0;
+        while (a < self.systems[s].after.len()) {
+            let dep = self.systems[s].after[a].raw;
+            if ((dep as usize) < n && self.systems[dep as usize].phase.raw == s_phase) {
+                if (!contains_u32(&adj[dep as usize], s_id)) {
+                    adj[dep as usize].push(s_id);
+                }
+            }
+            a = a + 1;
+        }
+        var b: usize = 0;
+        while (b < self.systems[s].before.len()) {
+            let next = self.systems[s].before[b].raw;
+            if (
+                (next as usize) < n && self.systems[next as usize].phase.raw == s_phase
+            ) {
+                if (!contains_u32(&adj[s], next)) {
+                    adj[s].push(next);
+                }
+            }
+            b = b + 1;
+        }
+        s = s + 1;
+    }
+    var k: usize = 0;
+    while (k < n) {
+        sort_u32_list(&mut adj[k]);
+        k = k + 1;
+    }
+
+    // 0 = unvisited, 1 = visiting (on stack), 2 = finished
+    var state = ArrayList<u8>.new();
+    var idx: usize = 0;
+    while (idx < n) {
+        state.push(0);
+        idx = idx + 1;
+    }
+
+    var stack_nodes = ArrayList<u32>.new();
+    var stack_next = ArrayList<usize>.new();
+    var root: usize = 0;
+    while (root < n) {
+        if (state[root] == 0) {
+            state[root] = 1;
+            stack_nodes.push(self.systems[root].id.raw);
+            stack_next.push(0);
+            while (stack_nodes.len() > 0) {
+                let top = stack_nodes.len() - 1;
+                let cur = stack_nodes[top];
+                let edge_idx = stack_next[top];
+                if (edge_idx < adj[cur as usize].len()) {
+                    stack_next[top] = edge_idx + 1;
+                    let nxt = adj[cur as usize][edge_idx];
+                    if (state[nxt as usize] == 1) {
+                        var pos: usize = 0;
+                        while (pos < stack_nodes.len()) {
+                            if (stack_nodes[pos] == nxt) {
+                                break;
+                            }
+                            pos = pos + 1;
+                        }
+                        var cycle = ArrayList<u32>.new();
+                        while (pos < stack_nodes.len()) {
+                            cycle.push(stack_nodes[pos]);
+                            pos = pos + 1;
+                        }
+                        cycle.push(nxt);
+                        return cycle;
+                    }
+                    if (state[nxt as usize] == 0) {
+                        state[nxt as usize] = 1;
+                        stack_nodes.push(nxt);
+                        stack_next.push(0);
+                    }
+                } else {
+                    state[cur as usize] = 2;
+                    let _dropped_node = stack_nodes.pop();
+                    let _dropped_idx = stack_next.pop();
+                }
+            }
+        }
+        root = root + 1;
+    }
+    return ArrayList<u32>.new();
+}
+
+/// Validates ordering constraints, barriers, and conflicts, returning a deterministic `CompiledPlan`.
+/// @fails unknown_system A `before` or `after` dependency targets an unregistered system ID.
+/// @fails invalid_phase An ordering edge points backward from a later phase to an earlier phase.
+/// @fails dependency_cycle Systems within a phase contain a directed dependency cycle.
+/// @fails missing_barrier A phase containing command-producing systems has no barrier at or after it.
+pub fn ScheduleGraph.compile(self: &Self): CompiledPlan fails EcsError {
+    let edges = try collect_validated_edges(&self.systems);
+    let n = self.systems.len();
+    let num_phases = self.phases.len();
+
+    // Reject backward cross-phase edges.
+    var e: usize = 0;
+    while (e < edges.len()) {
+        let from_phase = self.systems[edges[e].from.raw as usize].phase.raw;
+        let to_phase = self.systems[edges[e].to.raw as usize].phase.raw;
+        if (from_phase > to_phase) {
+            return err(EcsError.invalid_phase);
+        }
+        e = e + 1;
+    }
+
+    let adj = build_intra_phase_adj(&self.systems, &edges);
+
+    var in_degree = ArrayList<u32>.new();
+    var emitted = ArrayList<bool>.new();
+    var i: usize = 0;
+    while (i < n) {
+        in_degree.push(0);
+        emitted.push(false);
+        i = i + 1;
+    }
+    var u: usize = 0;
+    while (u < n) {
+        var k: usize = 0;
+        while (k < adj[u].len()) {
+            let v = adj[u][k] as usize;
+            in_degree[v] = in_degree[v] + 1;
+            k = k + 1;
+        }
+        u = u + 1;
+    }
+
+    var phase_orders = ArrayList<ArrayList<u32>>.new();
+    var phase_barriers = ArrayList<bool>.new();
+    var tie_break_diagnostics = ArrayList<ConflictDiagnostic>.new();
+
+    // Deterministic Kahn topological sort per phase, breaking ties by lowest SystemId.raw.
+    var p: usize = 0;
+    var phase_id: u32 = 0;
+    while (p < num_phases) {
+        var phase_sys = ArrayList<u32>.new();
+        var s: usize = 0;
+        while (s < n) {
+            if (self.systems[s].phase.raw == phase_id) {
+                phase_sys.push(self.systems[s].id.raw);
+            }
+            s = s + 1;
+        }
+
+        var order = ArrayList<u32>.new();
+        while (order.len() < phase_sys.len()) {
+            var picked = false;
+            var chosen: u32 = 0;
+            var c: usize = 0;
+            while (c < phase_sys.len()) {
+                let candidate = phase_sys[c];
+                if (!emitted[candidate as usize] && in_degree[candidate as usize] == 0) {
+                    picked = true;
+                    chosen = candidate;
+                    break;
+                }
+                c = c + 1;
+            }
+            if (!picked) {
+                return err(EcsError.dependency_cycle);
+            }
+            emitted[chosen as usize] = true;
+            order.push(chosen);
+            var k: usize = 0;
+            while (k < adj[chosen as usize].len()) {
+                let nxt = adj[chosen as usize][k] as usize;
+                in_degree[nxt] = in_degree[nxt] - 1;
+                k = k + 1;
+            }
+        }
+        phase_orders.push(move order);
+        phase_barriers.push(self.phases[p].has_barrier_after);
+
+        // Emit tie-break diagnostics for unordered overlapping writes within this phase.
+        var ia: usize = 0;
+        while (ia < phase_sys.len()) {
+            let sys_a = phase_sys[ia];
+            var ib: usize = ia + 1;
+            while (ib < phase_sys.len()) {
+                let sys_b = phase_sys[ib];
+                if (
+                    !is_reachable(&adj, n, sys_a, sys_b) &&
+                        !is_reachable(&adj, n, sys_b, sys_a)
+                ) {
+                    let decl_a = &self.systems[sys_a as usize];
+                    let decl_b = &self.systems[sys_b as usize];
+                    collect_write_conflicts(
+                        &mut tie_break_diagnostics,
+                        phase_id,
+                        sys_a,
+                        sys_b,
+                        false,
+                        &decl_a.read_components,
+                        &decl_a.write_components,
+                        &decl_b.read_components,
+                        &decl_b.write_components,
+                    );
+                    collect_write_conflicts(
+                        &mut tie_break_diagnostics,
+                        phase_id,
+                        sys_a,
+                        sys_b,
+                        true,
+                        &decl_a.read_resources,
+                        &decl_a.write_resources,
+                        &decl_b.read_resources,
+                        &decl_b.write_resources,
+                    );
+                }
+                ib = ib + 1;
+            }
+            ia = ia + 1;
+        }
+        p = p + 1;
+        phase_id = phase_id + 1;
+    }
+
+    // Verify every command-producing phase has a barrier at or after it.
+    var bp: usize = 0;
+    var bp_id: u32 = 0;
+    while (bp < num_phases) {
+        var has_commands = false;
+        var s: usize = 0;
+        while (s < n) {
+            if (
+                self.systems[s].phase.raw == bp_id && self.systems[s].uses_commands
+            ) {
+                has_commands = true;
+                break;
+            }
+            s = s + 1;
+        }
+        if (has_commands) {
+            var has_barrier = false;
+            var q = bp;
+            while (q < num_phases) {
+                if (self.phases[q].has_barrier_after) {
+                    has_barrier = true;
+                    break;
+                }
+                q = q + 1;
+            }
+            if (!has_barrier) {
+                return err(EcsError.missing_barrier);
+            }
+        }
+        bp = bp + 1;
+        bp_id = bp_id + 1;
+    }
+
+    return ok(
+        CompiledPlan {
+            phase_orders: move phase_orders,
+            phase_barriers: move phase_barriers,
+            tie_break_diagnostics: move tie_break_diagnostics,
+            cycle_path: ArrayList<u32>.new(),
+        }
+    );
+}
+
+fn empty_decl(name: StringView, phase: PhaseId): SystemDecl {
+    return SystemDecl {
+        id: SystemId { raw: 0 },
+        name: String.from(name),
+        phase: phase,
+        read_components: ArrayList<u32>.new(),
+        write_components: ArrayList<u32>.new(),
+        read_resources: ArrayList<u32>.new(),
+        write_resources: ArrayList<u32>.new(),
+        uses_commands: false,
+        is_exclusive: false,
+        after: ArrayList<SystemId>.new(),
+        before: ArrayList<SystemId>.new(),
+    };
+}
+
+test "deterministic topological sort breaks ties by registration ordinal" {
+    var graph = ScheduleGraph.new();
+    let p0 = match (graph.add_phase("update", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+
+    // Systems: s0 (independent), s1 (after s3), s2 (independent), s3 (independent).
+    // Expected order: s0, s2, s3, s1.
+    let d0 = empty_decl("s0", p0);
+    let s0 = match (graph.add_system(move d0)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var d1 = empty_decl("s1", p0);
+    d1.after.push(SystemId { raw: 3 });
+    let s1 = match (graph.add_system(move d1)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let d2 = empty_decl("s2", p0);
+    let s2 = match (graph.add_system(move d2)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let d3 = empty_decl("s3", p0);
+    let s3 = match (graph.add_system(move d3)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(s0.raw == 0 && s1.raw == 1 && s2.raw == 2 && s3.raw == 3);
+
+    let plan = match (graph.compile()) {
+        ok(v) => move v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(plan.phase_orders.len() == 1);
+    let order = &plan.phase_orders[0];
+    assert(order.len() == 4);
+    assert(order[0] == 0);
+    assert(order[1] == 2);
+    assert(order[2] == 3);
+    assert(order[3] == 1);
+    assert(plan.tie_break_diagnostics.len() == 0);
+}
+
+test "cycle detection returns dependency_cycle and concrete cycle path" {
+    var graph = ScheduleGraph.new();
+    let p0 = match (graph.add_phase("tick", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var d0 = empty_decl("a", p0);
+    d0.after.push(SystemId { raw: 2 });
+    let _s0 = match (graph.add_system(move d0)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var d1 = empty_decl("b", p0);
+    d1.after.push(SystemId { raw: 0 });
+    let _s1 = match (graph.add_system(move d1)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var d2 = empty_decl("c", p0);
+    d2.after.push(SystemId { raw: 1 });
+    let _s2 = match (graph.add_system(move d2)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+
+    match (graph.compile()) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e == EcsError.dependency_cycle);
+        },
+    }
+
+    let cycle = graph.find_cycle_path();
+    assert(cycle.len() == 4);
+    assert(cycle[0] == 0);
+    assert(cycle[1] == 1);
+    assert(cycle[2] == 2);
+    assert(cycle[3] == 0);
+}
+
+test "backward cross-phase edge rejected with invalid_phase" {
+    var graph = ScheduleGraph.new();
+    let p0 = match (graph.add_phase("early", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let p1 = match (graph.add_phase("late", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var d0 = empty_decl("early_sys", p0);
+    d0.after.push(SystemId { raw: 1 });
+    let _s0 = match (graph.add_system(move d0)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let d1 = empty_decl("late_sys", p1);
+    let _s1 = match (graph.add_system(move d1)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+
+    match (graph.compile()) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e == EcsError.invalid_phase);
+        },
+    }
+}
+
+test "unknown system dependency rejected" {
+    var graph = ScheduleGraph.new();
+    let p0 = match (graph.add_phase("main", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var d0 = empty_decl("lonely", p0);
+    d0.before.push(SystemId { raw: 42 });
+    let _s0 = match (graph.add_system(move d0)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+
+    match (graph.compile()) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e == EcsError.unknown_system);
+        },
+    }
+}
+
+test "missing barrier after command-producing phase rejected" {
+    var graph = ScheduleGraph.new();
+    let p0 = match (graph.add_phase("spawn", false)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let p1 = match (graph.add_phase("render", false)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var d0 = empty_decl("spawner", p0);
+    d0.uses_commands = true;
+    let _s0 = match (graph.add_system(move d0)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let d1 = empty_decl("renderer", p1);
+    let _s1 = match (graph.add_system(move d1)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+
+    match (graph.compile()) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e == EcsError.missing_barrier);
+        },
+    }
+
+    // Adding a later phase with a barrier satisfies the requirement.
+    let _p2 = match (graph.add_phase("flush", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let plan = match (graph.compile()) {
+        ok(v) => move v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(plan.phase_barriers.len() == 3);
+    assert(plan.phase_barriers[2]);
+}
+
+test "internal system read write and duplicate write conflicts rejected" {
+    var graph = ScheduleGraph.new();
+    let p0 = match (graph.add_phase("sim", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+
+    var comp_rw = empty_decl("comp_rw", p0);
+    comp_rw.read_components.push(7);
+    comp_rw.write_components.push(7);
+    match (graph.add_system(move comp_rw)) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e == EcsError.conflicting_access);
+        },
+    }
+
+    var comp_ww = empty_decl("comp_ww", p0);
+    comp_ww.write_components.push(3);
+    comp_ww.write_components.push(3);
+    match (graph.add_system(move comp_ww)) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e == EcsError.conflicting_access);
+        },
+    }
+
+    var res_rw = empty_decl("res_rw", p0);
+    res_rw.read_resources.push(9);
+    res_rw.write_resources.push(9);
+    match (graph.add_system(move res_rw)) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e == EcsError.conflicting_access);
+        },
+    }
+}
+
+test "tie break diagnostic emitted for unordered writes and suppressed when ordered" {
+    var unordered = ScheduleGraph.new();
+    let up0 = match (unordered.add_phase("physics", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var ua = empty_decl("writer_a", up0);
+    ua.write_components.push(10);
+    let _usa = match (unordered.add_system(move ua)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var ub = empty_decl("reader_b", up0);
+    ub.read_components.push(10);
+    ub.write_resources.push(5);
+    let _usb = match (unordered.add_system(move ub)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var uc = empty_decl("res_writer_c", up0);
+    uc.write_resources.push(5);
+    let _usc = match (unordered.add_system(move uc)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+
+    let uplan = match (unordered.compile()) {
+        ok(v) => move v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(uplan.tie_break_diagnostics.len() == 2);
+    assert(
+        uplan.tie_break_diagnostics[0] == ConflictDiagnostic {
+            phase_index: 0,
+            system_a: 0,
+            system_b: 1,
+            is_resource: false,
+            target_id: 10,
+        }
+    );
+    assert(
+        uplan.tie_break_diagnostics[1] == ConflictDiagnostic {
+            phase_index: 0,
+            system_a: 1,
+            system_b: 2,
+            is_resource: true,
+            target_id: 5,
+        }
+    );
+
+    var ordered = ScheduleGraph.new();
+    let op0 = match (ordered.add_phase("physics", true)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var oa = empty_decl("writer_a", op0);
+    oa.write_components.push(10);
+    let osa = match (ordered.add_system(move oa)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var ob = empty_decl("reader_b", op0);
+    ob.read_components.push(10);
+    ob.write_resources.push(5);
+    ob.after.push(osa);
+    let osb = match (ordered.add_system(move ob)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var oc = empty_decl("res_writer_c", op0);
+    oc.write_resources.push(5);
+    oc.after.push(osb);
+    let _osc = match (ordered.add_system(move oc)) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+
+    let oplan = match (ordered.compile()) {
+        ok(v) => move v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(oplan.tie_break_diagnostics.len() == 0);
+}

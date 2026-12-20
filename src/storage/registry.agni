@@ -1,0 +1,415 @@
+/// Component type registration and runtime metadata lookup.
+module storage::registry;
+
+import error::EcsError;
+import std::collection::ArrayList;
+import std::hash;
+import std::memory::core as mem;
+import std::memory::core::AllocError;
+import std::ops;
+import std::reflect;
+import std::reflect::TypeId;
+import std::reflect::TypeMap;
+import std::string::String;
+import std::string::StringView;
+import storage::column::ColumnOps;
+import storage::column::make_column_ops;
+import storage::column::make_tag_ops;
+
+const MAX_COMPONENT_ID: usize = 4294967295;
+
+/// Dense identifier assigned to each registered component type.
+pub struct ComponentId impl ops::Eq, ops::Order, hash::Hash, Copy, Plain {
+    /// Zero-based dense index within the owning `TypeRegistry`.
+    pub raw: u32;
+}
+
+/// Returns `true` when both identifiers share the same raw index.
+pub fn ComponentId.eq(self: &Self, other: &Self): bool {
+    return self.raw == other.raw;
+}
+
+/// Orders identifiers by their raw dense index.
+pub fn ComponentId.compare(self: &Self, other: &Self): ops::Ordering {
+    if (self.raw < other.raw) {
+        return .less;
+    }
+    if (self.raw > other.raw) {
+        return .greater;
+    }
+    return .equal;
+}
+
+/// Feeds the raw identifier into `state`.
+pub fn ComponentId.hash(self: &Self, state: &mut hash::SipHash13) {
+    state.write_u32(self.raw);
+}
+
+/// Storage kind of a registered component type.
+pub enum ComponentKind impl ops::Eq, Copy {
+    /// Dense column storage holding one `T` value per entity row.
+    data,
+    /// Zero-sized presence-only marker component with no column data.
+    tag,
+}
+
+fn kind_code(kind: ComponentKind): u8 {
+    match (kind) {
+        .data => {
+            return 0;
+        }
+        .tag => {
+            return 1;
+        }
+    }
+}
+
+/// Returns `true` when both kinds represent the same variant.
+pub fn ComponentKind.eq(self: &Self, other: &Self): bool {
+    return kind_code(*self) == kind_code(*other);
+}
+
+/// Runtime metadata and erased column vtable for a registered component type.
+pub struct ComponentDescriptor {
+    /// Assigned dense component identifier.
+    pub id: ComponentId;
+    /// Canonical compiler `TypeId` of the component type.
+    pub type_id: TypeId;
+    type_name: String;
+    /// Whether this component stores dense column data or is a tag.
+    pub kind: ComponentKind;
+    /// Byte size of the component type (`0` for tags and ZSTs).
+    pub size: usize;
+    /// Byte alignment of the component type.
+    pub align: usize;
+    /// Type-erased column operations for this component.
+    pub ops: ColumnOps;
+}
+
+/// Returns the canonical compiler type name of this component.
+pub fn ComponentDescriptor.name(self: &Self): StringView {
+    return self.type_name.view();
+}
+
+/// Registry mapping compiler `TypeId`s to dense `ComponentId`s and descriptors.
+pub struct TypeRegistry {
+    by_type: TypeMap<ComponentId>;
+    descriptors: ArrayList<ComponentDescriptor>;
+}
+
+fn map_alloc_error(err_val: AllocError): EcsError {
+    match (err_val) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+/// Creates an empty component type registry.
+pub fn TypeRegistry.new(): Self {
+    return TypeRegistry {
+        by_type: TypeMap<ComponentId>.new(),
+        descriptors: ArrayList<ComponentDescriptor>.new(),
+    };
+}
+
+/// Registers `T` as a dense data component, returning its existing ID if already registered as data.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is already registered as a tag component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Descriptor count exceeds `u32::MAX` or layout bounds.
+/// @fails out_of_memory Backing descriptor or name allocation failed.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn TypeRegistry.register_data<T: Owned>(self: &mut Self): ComponentId fails EcsError {
+    let tid = reflect::type_id<T>();
+    if let existing = self.by_type.get(tid) {
+        let idx = existing.raw as usize;
+        if (
+            idx < self.descriptors.len() && self.descriptors[idx].kind == ComponentKind.data
+        ) {
+            return ok(*existing);
+        }
+        return err(EcsError.unsupported_storage);
+    }
+    let next_idx = self.descriptors.len();
+    if (next_idx > MAX_COMPONENT_ID) {
+        return err(EcsError.capacity_overflow);
+    }
+    let id = ComponentId { raw: next_idx as u32 };
+    var owned_name = match String.try_from(reflect::type_name<T>()) {
+        ok(s) => move s,
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    };
+    let desc = ComponentDescriptor {
+        id: id,
+        type_id: tid,
+        type_name: move owned_name,
+        kind: ComponentKind.data,
+        size: mem::size_of<T>(),
+        align: mem::align_of<T>(),
+        ops: make_column_ops<T>(),
+    };
+    match self.descriptors.try_push(move desc) {
+        ok() => {}
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+    self.by_type.insert(tid, id);
+    return ok(id);
+}
+
+/// Registers zero-sized `T` as a presence-only tag component, returning its existing ID if already registered as a tag.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage `T` is non-zero-sized or already registered as a data component.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Descriptor count exceeds `u32::MAX` or layout bounds.
+/// @fails out_of_memory Backing descriptor or name allocation failed.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn TypeRegistry.register_tag<T: Owned>(self: &mut Self): ComponentId fails EcsError {
+    if (mem::size_of<T>() != 0) {
+        return err(EcsError.unsupported_storage);
+    }
+    let tid = reflect::type_id<T>();
+    if let existing = self.by_type.get(tid) {
+        let idx = existing.raw as usize;
+        if (
+            idx < self.descriptors.len() && self.descriptors[idx].kind == ComponentKind.tag
+        ) {
+            return ok(*existing);
+        }
+        return err(EcsError.unsupported_storage);
+    }
+    let next_idx = self.descriptors.len();
+    if (next_idx > MAX_COMPONENT_ID) {
+        return err(EcsError.capacity_overflow);
+    }
+    let id = ComponentId { raw: next_idx as u32 };
+    var owned_name = match String.try_from(reflect::type_name<T>()) {
+        ok(s) => move s,
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    };
+    let desc = ComponentDescriptor {
+        id: id,
+        type_id: tid,
+        type_name: move owned_name,
+        kind: ComponentKind.tag,
+        size: 0,
+        align: mem::align_of<T>(),
+        ops: make_tag_ops(),
+    };
+    match self.descriptors.try_push(move desc) {
+        ok() => {}
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+    self.by_type.insert(tid, id);
+    return ok(id);
+}
+
+/// Looks up the `ComponentId` registered for `T`, or `null` if unregistered.
+pub fn TypeRegistry.lookup<T>(self: &Self): ComponentId? {
+    return self.lookup_type_id(reflect::type_id<T>());
+}
+
+/// Looks up the `ComponentId` registered for `tid`, or `null` if unregistered.
+pub fn TypeRegistry.lookup_type_id(self: &Self, tid: TypeId): ComponentId? {
+    if let id = self.by_type.get(tid) {
+        return *id;
+    }
+    return null;
+}
+
+/// Borrows the descriptor for `id`, or `null` if `id` is out of range.
+pub fn TypeRegistry.descriptor(self: &Self, id: ComponentId): &ComponentDescriptor? {
+    let idx = id.raw as usize;
+    if (idx >= self.descriptors.len()) {
+        return null;
+    }
+    return &self.descriptors[idx];
+}
+
+/// Returns the number of registered component types.
+pub fn TypeRegistry.len(self: &Self): usize {
+    return self.descriptors.len();
+}
+
+/// Returns `true` when no component types are registered.
+pub fn TypeRegistry.is_empty(self: &Self): bool {
+    return self.descriptors.len() == 0;
+}
+
+struct Position {
+    x: f32;
+    y: f32;
+}
+
+struct Velocity {
+    dx: f32;
+    dy: f32;
+}
+
+struct MarkerA {}
+
+struct MarkerB {}
+
+test "registry idempotency and same-layout distinct types" {
+    var reg = TypeRegistry.new();
+    assert(reg.is_empty());
+    assert(reg.len() == 0);
+
+    let pos_id = match reg.register_data<Position>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register Position failed");
+            return;
+        }
+    };
+    let pos_again = match reg.register_data<Position>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "re-register Position failed");
+            return;
+        }
+    };
+    let vel_id = match reg.register_data<Velocity>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register Velocity failed");
+            return;
+        }
+    };
+
+    assert(pos_id == pos_again);
+    assert(pos_id != vel_id);
+    assert(pos_id.compare(&vel_id).is_lt());
+    assert(reg.len() == 2);
+    assert(!reg.is_empty());
+    if let id = reg.lookup<Position>() {
+        assert(id == pos_id);
+    } else {
+        assert(false, "missing Position lookup");
+    }
+    if let id = reg.lookup<Velocity>() {
+        assert(id == vel_id);
+    } else {
+        assert(false, "missing Velocity lookup");
+    }
+    if let id = reg.lookup_type_id(reflect::type_id<Position>()) {
+        assert(id == pos_id);
+    } else {
+        assert(false, "missing Position lookup_type_id");
+    }
+    assert(reg.lookup<MarkerA>() == null);
+
+    if let desc = reg.descriptor(pos_id) {
+        assert(desc.id == pos_id);
+        assert(desc.kind == ComponentKind.data);
+        assert(desc.size == mem::size_of<Position>());
+        assert(desc.align == mem::align_of<Position>());
+        assert(desc.type_id == reflect::type_id<Position>());
+        assert(!desc.name().is_empty());
+    } else {
+        assert(false, "missing Position descriptor");
+    }
+    assert(reg.descriptor(ComponentId { raw: 99 }) == null);
+}
+
+test "registry tag vs data conflict and non-zst tag rejection" {
+    var reg = TypeRegistry.new();
+
+    match reg.register_tag<Position>() {
+        ok(_) => {
+            assert(false, "non-ZST tag must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+
+    let tag_a = match reg.register_tag<MarkerA>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register MarkerA tag failed");
+            return;
+        }
+    };
+    let tag_a_again = match reg.register_tag<MarkerA>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "re-register MarkerA tag failed");
+            return;
+        }
+    };
+    assert(tag_a == tag_a_again);
+
+    match reg.register_data<MarkerA>() {
+        ok(_) => {
+            assert(false, "tag registered as data must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+
+    let data_b = match reg.register_data<MarkerB>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register MarkerB data failed");
+            return;
+        }
+    };
+    match reg.register_tag<MarkerB>() {
+        ok(_) => {
+            assert(false, "data registered as tag must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    assert(tag_a != data_b);
+    assert(reg.len() == 2);
+
+    if let d = reg.descriptor(tag_a) {
+        assert(d.kind == ComponentKind.tag);
+        assert(d.size == 0);
+    } else {
+        assert(false, "missing MarkerA descriptor");
+    }
+    if let d = reg.descriptor(data_b) {
+        assert(d.kind == ComponentKind.data);
+        assert(d.size == 0);
+    } else {
+        assert(false, "missing MarkerB descriptor");
+    }
+}

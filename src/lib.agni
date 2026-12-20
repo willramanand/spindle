@@ -3,6 +3,7 @@ module spindle;
 
 pub import entity::{Entity, EntityDirectory, Location};
 pub import error::EcsError;
+pub import query::terms::{ProjectionKind, ProjectionTerm, QueryTerms, Signature};
 pub import run::diagnostics::{
     AccessMode,
     CommandRejectKind,
@@ -15,3 +16,24 @@ pub import run::diagnostics::{
     TraceConfig,
     WorldCounters,
 };
+pub import run::graph::{
+    CompiledPlan,
+    ConflictDiagnostic,
+    DependencyEdge,
+    PhaseDecl,
+    PhaseId,
+    ScheduleGraph,
+    SystemDecl,
+    SystemId,
+};
+pub import run::resources::{ResourceId, ResourceStore};
+pub import storage::column::{
+    ColumnOps,
+    column_slice,
+    column_slice_mut,
+    make_column_ops,
+    make_tag_ops,
+    push_typed,
+    replace_typed,
+};
+pub import storage::registry::{ComponentDescriptor, ComponentId, ComponentKind, TypeRegistry};

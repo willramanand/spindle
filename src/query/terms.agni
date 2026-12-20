@@ -1,0 +1,1009 @@
+/// Query terms, canonical component signatures, and alias-checked projections.
+module query::terms;
+
+import error::EcsError;
+import std::collection::ArrayList;
+import std::hash::SipHash13;
+import std::memory::core::AllocError;
+import std::ops;
+import std::slice;
+
+fn map_alloc_error(e: AllocError): EcsError {
+    match (e) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+fn compute_signature_hash(ids: Slice<u32>): u64 {
+    var hasher = SipHash13.new();
+    hasher.write_usize(ids.len());
+    var i: usize = 0;
+    while (i < ids.len()) {
+        hasher.write_u32(ids[i]);
+        i += 1;
+    }
+    return hasher.finish();
+}
+
+/// Canonical sorted, deduplicated set of component IDs with a cached 64-bit hash.
+///
+/// Supports arbitrary `u32` component IDs without any fixed bit-width limit.
+pub struct Signature impl ops::Eq {
+    ids: ArrayList<u32>;
+    hash_val: u64;
+}
+
+/// Creates an empty component signature.
+pub fn Signature.empty(): Self {
+    let empty_slice: Slice<u32> = slice::empty<u32>();
+    return Signature {
+        ids: ArrayList<u32>.new(),
+        hash_val: compute_signature_hash(empty_slice),
+    };
+}
+
+/// Canonicalizes an unsorted slice of component IDs into a sorted, unique `Signature`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate `raw_ids` contains the same component ID more than once.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Buffer size calculation exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate storage for the signature.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Signature.from_unsorted(raw_ids: Slice<u32>): Self fails EcsError {
+    var ids = ArrayList<u32>.new();
+    if (!raw_ids.is_empty()) {
+        match ids.try_extend_from_slice(raw_ids) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+        ids.as_mut_slice().sort_unstable();
+        var i: usize = 1;
+        while (i < ids.len()) {
+            if (ids[i] == ids[i - 1]) {
+                return err(EcsError.component_duplicate);
+            }
+            i += 1;
+        }
+    }
+    let hash_val = compute_signature_hash(ids.as_slice());
+    return ok(Signature { ids: move ids, hash_val: hash_val });
+}
+
+/// Returns a new `Signature` containing all IDs from `self` plus `id`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate `id` is already present in `self`.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Buffer size calculation exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate storage for the new signature.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Signature.with_added(self: &Self, id: u32): Self fails EcsError {
+    let src = self.ids.as_slice();
+    let insert_at = match src.binary_search(&id) {
+        .found { index: _i } => {
+            return err(EcsError.component_duplicate);
+        }
+        .missing { insert_at: at } => at,
+    };
+    let n = src.len();
+    var ids = ArrayList<u32>.new();
+    match ids.try_reserve(n + 1) {
+        ok() => {},
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+    if (insert_at > 0) {
+        match ids.try_extend_from_slice(src[0..insert_at]) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    }
+    ids.push_within_capacity(id);
+    if (insert_at < n) {
+        match ids.try_extend_from_slice(src[insert_at..n]) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    }
+    let hash_val = compute_signature_hash(ids.as_slice());
+    return ok(Signature { ids: move ids, hash_val: hash_val });
+}
+
+/// Returns a new `Signature` containing all IDs from `self` except `id`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent `id` is not present in `self`.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Buffer size calculation exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate storage for the new signature.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Signature.with_removed(self: &Self, id: u32): Self fails EcsError {
+    let src = self.ids.as_slice();
+    let remove_at = match src.binary_search(&id) {
+        .found { index: idx } => idx,
+        .missing { insert_at: _at } => {
+            return err(EcsError.component_absent);
+        }
+    };
+    let n = src.len();
+    var ids = ArrayList<u32>.new();
+    if (n > 1) {
+        match ids.try_reserve(n - 1) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+        if (remove_at > 0) {
+            match ids.try_extend_from_slice(src[0..remove_at]) {
+                ok() => {},
+                err(e) => {
+                    return err(map_alloc_error(e));
+                }
+            }
+        }
+        if (remove_at + 1 < n) {
+            match ids.try_extend_from_slice(src[remove_at + 1..n]) {
+                ok() => {},
+                err(e) => {
+                    return err(map_alloc_error(e));
+                }
+            }
+        }
+    }
+    let hash_val = compute_signature_hash(ids.as_slice());
+    return ok(Signature { ids: move ids, hash_val: hash_val });
+}
+
+/// Returns `true` when `id` is present in this signature (binary search).
+pub fn Signature.contains(self: &Self, id: u32): bool {
+    return self.ids.as_slice().binary_search(&id).is_found();
+}
+
+/// Returns the sorted index of `id` within this signature, or `null` when absent.
+pub fn Signature.index_of(self: &Self, id: u32): usize? {
+    return self.ids.as_slice().binary_search(&id).index();
+}
+
+/// Borrows the canonical sorted slice of component IDs.
+pub fn Signature.as_slice(self: &Self): Slice<u32> {
+    return self.ids.as_slice();
+}
+
+/// Returns the number of component IDs in this signature.
+pub fn Signature.len(self: &Self): usize {
+    return self.ids.len();
+}
+
+/// Returns `true` when this signature contains no component IDs.
+pub fn Signature.is_empty(self: &Self): bool {
+    return self.ids.is_empty();
+}
+
+/// Returns the precomputed 64-bit hash over the canonical sorted component IDs.
+pub fn Signature.hash_code(self: &Self): u64 {
+    return self.hash_val;
+}
+
+/// Creates an independent deep copy of this signature.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Buffer size calculation exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate storage for the copy.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Signature.clone_sig(self: &Self): Self fails EcsError {
+    var ids = ArrayList<u32>.new();
+    let src = self.ids.as_slice();
+    if (!src.is_empty()) {
+        match ids.try_extend_from_slice(src) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    }
+    return ok(Signature { ids: move ids, hash_val: self.hash_val });
+}
+
+/// Returns `true` when both signatures have the same hash and identical sorted component IDs.
+pub fn Signature.eq(self: &Self, other: &Self): bool {
+    if (self.hash_val != other.hash_val) {
+        return false;
+    }
+    return self.ids.as_slice().eq(other.ids.as_slice());
+}
+
+/// Access mode for a single term in a query projection list.
+pub enum ProjectionKind impl ops::Eq, Copy {
+    /// Projects the owning entity handle.
+    entity,
+    /// Projects a shared read-only reference to a component.
+    read,
+    /// Projects an exclusive writable reference to a component.
+    write,
+}
+
+fn projection_kind_code(kind: ProjectionKind): u32 {
+    match (kind) {
+        .entity => {
+            return 0;
+        }
+        .read => {
+            return 1;
+        }
+        .write => {
+            return 2;
+        }
+    }
+}
+
+/// Returns `true` when both projection kinds represent the same access mode.
+pub fn ProjectionKind.eq(self: &Self, other: &Self): bool {
+    return projection_kind_code(*self) == projection_kind_code(*other);
+}
+
+/// Single declared term in a query's output projection.
+pub struct ProjectionTerm impl ops::Eq, Copy {
+    /// Access kind of this projected term.
+    pub kind: ProjectionKind;
+    /// Component ID for `read`/`write` terms; unused (`0`) for `entity` terms.
+    pub component_id: u32;
+}
+
+/// Returns `true` when both projection terms have identical kind and component ID.
+pub fn ProjectionTerm.eq(self: &Self, other: &Self): bool {
+    return self.kind == other.kind && self.component_id == other.component_id;
+}
+
+fn has_projection_term(terms: Slice<ProjectionTerm>, kind: ProjectionKind, id: u32): bool {
+    var i: usize = 0;
+    while (i < terms.len()) {
+        if (terms[i].kind == kind && terms[i].component_id == id) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Validated query filter and ordered projection terms.
+///
+/// Tracks sorted unique `required` and `excluded` component IDs alongside the
+/// declared projection order, rejecting contradictory filters and aliasing accesses.
+pub struct QueryTerms {
+    required: ArrayList<u32>;
+    excluded: ArrayList<u32>;
+    projection: ArrayList<ProjectionTerm>;
+}
+
+/// Creates an empty query term specification.
+pub fn QueryTerms.new(): Self {
+    return QueryTerms {
+        required: ArrayList<u32>.new(),
+        excluded: ArrayList<u32>.new(),
+        projection: ArrayList<ProjectionTerm>.new(),
+    };
+}
+
+/// Appends an entity handle projection term in declaration order.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Projection buffer size exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow the projection list.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn QueryTerms.add_entity(self: &mut Self) fails EcsError {
+    let term = ProjectionTerm { kind: ProjectionKind.entity, component_id: 0 };
+    match self.projection.try_push(term) {
+        ok() => {
+            return ok();
+        }
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+}
+
+/// Adds a shared read projection term for component `id` (implies `id` is required).
+///
+/// Multiple shared reads of the same component ID are permitted.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Component `id` is already projected for write access.
+/// @fails invalid_plan Component `id` is already excluded by this query.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Backing buffer size exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow query term storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn QueryTerms.add_read(self: &mut Self, id: u32) fails EcsError {
+    if (self.excluded.as_slice().binary_search(&id).is_found()) {
+        return err(EcsError.invalid_plan);
+    }
+    if (has_projection_term(self.projection.as_slice(), ProjectionKind.write, id)) {
+        return err(EcsError.conflicting_access);
+    }
+    let req_search = self.required.as_slice().binary_search(&id);
+    let need_req = !req_search.is_found();
+    if (need_req) {
+        match self.required.try_reserve(1) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    }
+    match self.projection.try_reserve(1) {
+        ok() => {},
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+    if (need_req) {
+        self.required.insert(req_search.insert_at(), id);
+    }
+    self.projection.push_within_capacity(
+        ProjectionTerm { kind: ProjectionKind.read, component_id: id }
+    );
+    return ok();
+}
+
+/// Adds an exclusive write projection term for component `id` (implies `id` is required).
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Component `id` is already projected for read or write access.
+/// @fails invalid_plan Component `id` is already excluded by this query.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Backing buffer size exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow query term storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn QueryTerms.add_write(self: &mut Self, id: u32) fails EcsError {
+    if (self.excluded.as_slice().binary_search(&id).is_found()) {
+        return err(EcsError.invalid_plan);
+    }
+    let terms = self.projection.as_slice();
+    if (
+        has_projection_term(terms, ProjectionKind.read, id) ||
+            has_projection_term(terms, ProjectionKind.write, id)
+    ) {
+        return err(EcsError.conflicting_access);
+    }
+    let req_search = self.required.as_slice().binary_search(&id);
+    let need_req = !req_search.is_found();
+    if (need_req) {
+        match self.required.try_reserve(1) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    }
+    match self.projection.try_reserve(1) {
+        ok() => {},
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+    if (need_req) {
+        self.required.insert(req_search.insert_at(), id);
+    }
+    self.projection.push_within_capacity(
+        ProjectionTerm { kind: ProjectionKind.write, component_id: id }
+    );
+    return ok();
+}
+
+/// Adds a presence-only filter requiring component `id` without projecting it.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Component `id` is already excluded by this query.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Backing buffer size exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow the required filter list.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn QueryTerms.add_require(self: &mut Self, id: u32) fails EcsError {
+    if (self.excluded.as_slice().binary_search(&id).is_found()) {
+        return err(EcsError.invalid_plan);
+    }
+    match self.required.as_slice().binary_search(&id) {
+        .found { index: _i } => {
+            return ok();
+        }
+        .missing { insert_at: at } => {
+            match self.required.try_insert(at, id) {
+                ok() => {
+                    return ok();
+                }
+                err(e) => {
+                    return err(map_alloc_error(e));
+                }
+            }
+        }
+    }
+}
+
+/// Adds an exclusion filter forbidding component `id`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Component `id` is already required by this query.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Backing buffer size exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow the excluded filter list.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn QueryTerms.add_exclude(self: &mut Self, id: u32) fails EcsError {
+    if (self.required.as_slice().binary_search(&id).is_found()) {
+        return err(EcsError.invalid_plan);
+    }
+    match self.excluded.as_slice().binary_search(&id) {
+        .found { index: _i } => {
+            return ok();
+        }
+        .missing { insert_at: at } => {
+            match self.excluded.try_insert(at, id) {
+                ok() => {
+                    return ok();
+                }
+                err(e) => {
+                    return err(map_alloc_error(e));
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when `sig` contains every required ID and no excluded ID.
+///
+/// Runs in O(|required| + |excluded| + |sig|) via sorted merge for arbitrary component IDs.
+pub fn QueryTerms.matches(self: &Self, sig: &Signature): bool {
+    let req = self.required.as_slice();
+    let exc = self.excluded.as_slice();
+    let s = sig.as_slice();
+    let req_len = req.len();
+    let exc_len = exc.len();
+    let sig_len = s.len();
+
+    var ri: usize = 0;
+    var ei: usize = 0;
+    var si: usize = 0;
+
+    while (si < sig_len) {
+        if (ri == req_len && ei == exc_len) {
+            return true;
+        }
+        let cur = s[si];
+        while (ei < exc_len && exc[ei] < cur) {
+            ei += 1;
+        }
+        if (ei < exc_len && exc[ei] == cur) {
+            return false;
+        }
+        if (ri < req_len) {
+            if (req[ri] < cur) {
+                return false;
+            }
+            if (req[ri] == cur) {
+                ri += 1;
+            }
+        }
+        si += 1;
+    }
+
+    return ri == req_len;
+}
+
+/// Borrows the sorted unique slice of required component IDs.
+pub fn QueryTerms.required_ids(self: &Self): Slice<u32> {
+    return self.required.as_slice();
+}
+
+/// Borrows the sorted unique slice of excluded component IDs.
+pub fn QueryTerms.excluded_ids(self: &Self): Slice<u32> {
+    return self.excluded.as_slice();
+}
+
+/// Borrows the ordered slice of declared projection terms.
+pub fn QueryTerms.projection_terms(self: &Self): Slice<ProjectionTerm> {
+    return self.projection.as_slice();
+}
+
+test "signature canonicalization and high ids" {
+    let empty_sig = Signature.empty();
+    assert(empty_sig.is_empty(), "empty signature must be empty");
+    assert(empty_sig.len() == 0, "empty signature length must be 0");
+    assert(!empty_sig.contains(0), "empty signature must not contain id 0");
+    assert(empty_sig.index_of(0) == null, "empty index_of must be null");
+
+    let empty_from_slice = match Signature.from_unsorted(slice::empty<u32>()) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "empty from_unsorted should succeed");
+            return;
+        }
+    };
+    assert(empty_sig == empty_from_slice, "empty signatures must compare equal");
+    assert(
+        empty_sig.hash_code() == empty_from_slice.hash_code(),
+        "empty signature hashes must match"
+    );
+
+    let raw_a: u32[5] = [512, 7, 1025, 65, 0];
+    let raw_b: u32[5] = [0, 65, 512, 1025, 7];
+    let sig_a = match Signature.from_unsorted(&raw_a) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "sig_a construction should succeed");
+            return;
+        }
+    };
+    let sig_b = match Signature.from_unsorted(&raw_b) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "sig_b construction should succeed");
+            return;
+        }
+    };
+    assert(sig_a == sig_b, "reordered inputs must yield equal canonical signatures");
+    assert(sig_a.hash_code() == sig_b.hash_code(), "equal signatures must share hash");
+    assert(sig_a.len() == 5, "signature length should be 5");
+
+    let sorted_ids = sig_a.as_slice();
+    assert(sorted_ids[0] == 0, "first sorted id should be 0");
+    assert(sorted_ids[1] == 7, "second sorted id should be 7");
+    assert(sorted_ids[2] == 65, "third sorted id should be 65");
+    assert(sorted_ids[3] == 512, "fourth sorted id should be 512");
+    assert(sorted_ids[4] == 1025, "fifth sorted id should be 1025");
+
+    assert(sig_a.contains(65), "must contain id 65");
+    assert(sig_a.contains(512), "must contain id 512");
+    assert(sig_a.contains(1025), "must contain id 1025");
+    assert(!sig_a.contains(64), "must not contain id 64");
+
+    if let idx = sig_a.index_of(512) {
+        assert(idx == 3, "index_of(512) must be 3");
+    } else {
+        assert(false, "index_of(512) must be present");
+    }
+    assert(sig_a.index_of(999) == null, "index_of(999) must be null");
+
+    let dup_raw: u32[4] = [3, 500, 1, 500];
+    let dup_res = Signature.from_unsorted(&dup_raw);
+    match move dup_res {
+        ok(_s) => {
+            assert(false, "duplicate component id must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.component_duplicate, "expected component_duplicate");
+        }
+    }
+
+    let cloned = match sig_a.clone_sig() {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "clone_sig should succeed");
+            return;
+        }
+    };
+    assert(cloned == sig_a, "cloned signature must equal original");
+    assert(cloned.hash_code() == sig_a.hash_code(), "cloned hash must equal original");
+}
+
+test "signature add and remove" {
+    var sig = Signature.empty();
+    sig = match sig.with_added(200) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "add 200 failed");
+            return;
+        }
+    };
+    sig = match sig.with_added(3) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "add 3 failed");
+            return;
+        }
+    };
+    sig = match sig.with_added(1500) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "add 1500 failed");
+            return;
+        }
+    };
+    sig = match sig.with_added(64) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "add 64 failed");
+            return;
+        }
+    };
+
+    let expected_raw: u32[4] = [1500, 64, 3, 200];
+    let expected = match Signature.from_unsorted(&expected_raw) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "expected construction failed");
+            return;
+        }
+    };
+    assert(sig == expected, "with_added must preserve sorted canonical order");
+    assert(sig.hash_code() == expected.hash_code(), "hashes must match");
+
+    match sig.with_added(64) {
+        ok(_s) => {
+            assert(false, "duplicate with_added must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.component_duplicate, "expected component_duplicate");
+        }
+    }
+
+    let without_mid = match sig.with_removed(64) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "remove 64 failed");
+            return;
+        }
+    };
+    assert(!without_mid.contains(64), "removed id must be absent");
+    assert(without_mid.len() == 3, "length after remove must be 3");
+    assert(sig.contains(64), "original signature must remain unchanged");
+
+    match without_mid.with_removed(64) {
+        ok(_s) => {
+            assert(false, "absent with_removed must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.component_absent, "expected component_absent");
+        }
+    }
+
+    let single = match Signature.empty().with_added(777) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "add 777 failed");
+            return;
+        }
+    };
+    let cleared = match single.with_removed(777) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "remove 777 failed");
+            return;
+        }
+    };
+    assert(cleared == Signature.empty(), "removing sole id yields empty signature");
+    assert(
+        cleared.hash_code() == Signature.empty().hash_code(),
+        "cleared hash must equal empty hash"
+    );
+}
+
+test "query terms matching and filters" {
+    let empty_sig = Signature.empty();
+    let tag_only_raw: u32[2] = [140, 2000];
+    let tag_only_sig = match Signature.from_unsorted(&tag_only_raw) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "tag_only construction failed");
+            return;
+        }
+    };
+    let match_raw: u32[4] = [1, 140, 200, 1200];
+    let match_sig = match Signature.from_unsorted(&match_raw) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "match_sig construction failed");
+            return;
+        }
+    };
+    let excluded_raw: u32[5] = [1, 140, 200, 999, 1200];
+    let excluded_sig = match Signature.from_unsorted(&excluded_raw) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "excluded_sig construction failed");
+            return;
+        }
+    };
+    let missing_raw: u32[2] = [1, 200];
+    let missing_sig = match Signature.from_unsorted(&missing_raw) {
+        ok(s) => move s,
+        err(_e) => {
+            assert(false, "missing_sig construction failed");
+            return;
+        }
+    };
+
+    let empty_terms = QueryTerms.new();
+    assert(empty_terms.matches(&empty_sig), "empty query matches empty sig");
+    assert(empty_terms.matches(&match_sig), "empty query matches non-empty sig");
+
+    var tag_query = QueryTerms.new();
+    match tag_query.add_require(2000) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_require 2000 failed");
+        }
+    }
+    match tag_query.add_require(140) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_require 140 failed");
+        }
+    }
+    match tag_query.add_require(140) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "idempotent add_require failed");
+        }
+    }
+    assert(tag_query.required_ids().len() == 2, "required ids must be deduplicated");
+    assert(tag_query.matches(&tag_only_sig), "tag-only query must match tag-only sig");
+    assert(!tag_query.matches(&empty_sig), "tag-only query must not match empty sig");
+    assert(!tag_query.matches(&missing_sig), "tag-only query must not match missing sig");
+
+    var req_exc = QueryTerms.new();
+    match req_exc.add_read(140) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_read 140 failed");
+        }
+    }
+    match req_exc.add_write(1200) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_write 1200 failed");
+        }
+    }
+    match req_exc.add_exclude(999) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_exclude 999 failed");
+        }
+    }
+    match req_exc.add_exclude(999) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "idempotent add_exclude failed");
+        }
+    }
+    assert(req_exc.excluded_ids().len() == 1, "excluded ids must be deduplicated");
+    assert(req_exc.matches(&match_sig), "must match sig with required and no excluded");
+    assert(!req_exc.matches(&excluded_sig), "must reject sig with excluded id");
+    assert(!req_exc.matches(&missing_sig), "must reject sig missing required id");
+    assert(!req_exc.matches(&empty_sig), "must reject empty sig");
+    assert(!req_exc.matches(&tag_only_sig), "must reject sig missing 1200");
+}
+
+test "query terms contradictions and alias rejection" {
+    var terms = QueryTerms.new();
+    match terms.add_entity() {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_entity failed");
+        }
+    }
+    match terms.add_read(130) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "first add_read 130 failed");
+        }
+    }
+    // Duplicate shared read is allowed and preserves projection order.
+    match terms.add_read(130) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "duplicate shared read must be allowed");
+        }
+    }
+    assert(terms.required_ids().len() == 1, "duplicate read must not duplicate required");
+    assert(terms.projection_terms().len() == 3, "projection must retain declared order");
+
+    // Read then write conflicts.
+    match terms.add_write(130) {
+        ok() => {
+            assert(false, "read/write alias must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.conflicting_access, "expected conflicting_access");
+        }
+    }
+
+    // Write then write and write then read conflict.
+    match terms.add_write(500) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "first add_write 500 failed");
+        }
+    }
+    match terms.add_write(500) {
+        ok() => {
+            assert(false, "write/write alias must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.conflicting_access, "expected conflicting_access");
+        }
+    }
+    match terms.add_read(500) {
+        ok() => {
+            assert(false, "write/read alias must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.conflicting_access, "expected conflicting_access");
+        }
+    }
+
+    // Exclude contradicts required.
+    match terms.add_exclude(130) {
+        ok() => {
+            assert(false, "excluding required id must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan, "expected invalid_plan");
+        }
+    }
+
+    // Require / read / write contradict excluded.
+    match terms.add_exclude(900) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_exclude 900 failed");
+        }
+    }
+    match terms.add_require(900) {
+        ok() => {
+            assert(false, "requiring excluded id must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan, "expected invalid_plan");
+        }
+    }
+    match terms.add_read(900) {
+        ok() => {
+            assert(false, "reading excluded id must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan, "expected invalid_plan");
+        }
+    }
+    match terms.add_write(900) {
+        ok() => {
+            assert(false, "writing excluded id must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan, "expected invalid_plan");
+        }
+    }
+
+    // Verify exact projection term order.
+    let proj = terms.projection_terms();
+    assert(proj.len() == 4, "expected 4 projection terms");
+    assert(
+        proj[0] == ProjectionTerm { kind: ProjectionKind.entity, component_id: 0 },
+        "term 0 should be entity"
+    );
+    assert(
+        proj[1] == ProjectionTerm { kind: ProjectionKind.read, component_id: 130 },
+        "term 1 should be read(130)"
+    );
+    assert(
+        proj[2] == ProjectionTerm { kind: ProjectionKind.read, component_id: 130 },
+        "term 2 should be read(130)"
+    );
+    assert(
+        proj[3] == ProjectionTerm { kind: ProjectionKind.write, component_id: 500 },
+        "term 3 should be write(500)"
+    );
+}

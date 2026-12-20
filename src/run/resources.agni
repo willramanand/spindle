@@ -1,0 +1,632 @@
+/// World-owned typed singleton resource storage with dense scheduler IDs.
+module run::resources;
+
+import error::EcsError;
+import std::any::Any;
+import std::cell::Cell;
+import std::collection::ArrayList;
+import std::hash;
+import std::hash::SipHash13;
+import std::ops;
+import std::reflect;
+import std::reflect::{TypeId, TypeMap};
+import std::shared::Shared;
+
+const MAX_RESOURCE_ID: usize = 4294967295;
+
+/// Dense identifier assigned to a registered resource type for scheduler conflict tracking.
+pub struct ResourceId impl ops::Eq, hash::Hash, Copy, Plain {
+    /// Zero-based dense resource type index.
+    pub raw: u32;
+}
+
+/// Returns `true` when both identifiers refer to the same dense resource slot.
+pub fn ResourceId.eq(self: &Self, other: &Self): bool {
+    return self.raw == other.raw;
+}
+
+/// Feeds the dense resource identifier into `state`.
+pub fn ResourceId.hash(self: &Self, state: &mut SipHash13) {
+    state.write_u32(self.raw);
+}
+
+/// World-owned store mapping singleton resource types to dense `ResourceId`s and erased values.
+pub struct ResourceStore {
+    ids: TypeMap<ResourceId>;
+    id_to_type: ArrayList<TypeId>;
+    values: TypeMap<Any>;
+}
+
+/// Creates an empty `ResourceStore`.
+pub fn ResourceStore.new(): Self {
+    return ResourceStore {
+        ids: TypeMap<ResourceId>.new(),
+        id_to_type: ArrayList<TypeId>.new(),
+        values: TypeMap<Any>.new(),
+    };
+}
+
+/// Idempotently assigns and returns a dense `ResourceId` for `T` without requiring a live value.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registered resource count exceeded `u32` range.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn ResourceStore.register_id<T: Owned>(self: &mut Self): ResourceId fails EcsError {
+    let tid = reflect::type_id<T>();
+    if let existing = self.ids.get(tid) {
+        return ok(*existing);
+    }
+    let next_idx = self.id_to_type.len();
+    if (next_idx > MAX_RESOURCE_ID) {
+        return err(EcsError.capacity_overflow);
+    }
+    let id = ResourceId { raw: next_idx as u32 }; // bounded: checked against MAX_RESOURCE_ID above
+    self.id_to_type.push(tid);
+    self.ids.insert(tid, id);
+    return ok(id);
+}
+
+/// Returns the registered dense `ResourceId` for `T`, or `null` if `T` has never been registered.
+pub fn ResourceStore.id_of<T>(self: &Self): ResourceId? {
+    if let id = self.ids.get(reflect::type_id<T>()) {
+        return *id;
+    }
+    return null;
+}
+
+/// Inserts a live singleton resource of type `T` and returns its dense `ResourceId`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource A live resource of type `T` is already present in the store.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Registered resource count exceeded `u32` range.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn ResourceStore.insert<T: Owned>(self: &mut Self, value: T): ResourceId fails EcsError {
+    let tid = reflect::type_id<T>();
+    if (self.values.contains(tid)) {
+        return err(EcsError.duplicate_resource);
+    }
+    let id = try self.register_id<T>();
+    self.values.insert(tid, Any.new<T>(move value));
+    return ok(id);
+}
+
+/// Replaces an existing live resource of type `T`, dropping the previous value exactly once.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in the store.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn ResourceStore.replace<T: Owned>(self: &mut Self, value: T) fails EcsError {
+    let tid = reflect::type_id<T>();
+    if (!self.values.contains(tid)) {
+        return err(EcsError.missing_resource);
+    }
+    self.values.insert(tid, Any.new<T>(move value));
+    return ok();
+}
+
+/// Removes and returns ownership of the live resource of type `T`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in the store.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Stored erased value did not match its registered `TypeId`.
+pub fn ResourceStore.remove<T: Owned>(self: &mut Self): T fails EcsError {
+    let tid = reflect::type_id<T>();
+    if let boxed = self.values.remove(tid) {
+        if let value = (move boxed).downcast<T>() {
+            return ok(value);
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.missing_resource);
+}
+
+/// Returns `true` when a live resource value of type `T` is currently stored.
+pub fn ResourceStore.contains<T>(self: &Self): bool {
+    return self.values.contains(reflect::type_id<T>());
+}
+
+/// Returns `true` when a live resource value exists for dense identifier `id`.
+pub fn ResourceStore.contains_id(self: &Self, id: ResourceId): bool {
+    let idx = id.raw as usize;
+    if (idx >= self.id_to_type.len()) {
+        return false;
+    }
+    return self.values.contains(self.id_to_type[idx]);
+}
+
+/// Borrows the live resource of type `T` immutably.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in the store.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Stored erased value did not match its registered `TypeId`.
+pub fn ResourceStore.get_ref<T>(self: &Self): &T fails EcsError {
+    let tid = reflect::type_id<T>();
+    if let boxed = self.values.get(tid) {
+        if let val = boxed.downcast_ref<T>() {
+            return ok(val);
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.missing_resource);
+}
+
+/// Borrows the live resource of type `T` mutably.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in the store.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Stored erased value did not match its registered `TypeId`.
+pub fn ResourceStore.get_mut<T>(self: &mut Self): &mut T fails EcsError {
+    let tid = reflect::type_id<T>();
+    if let boxed = self.values.get_mut(tid) {
+        if let val = boxed.downcast_mut<T>() {
+            return ok(val);
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.missing_resource);
+}
+
+/// Runs `f` with a shared borrow of the live resource of type `T`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in the store.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Stored erased value did not match its registered `TypeId`.
+pub fn ResourceStore.with_read<
+    T,
+    R,
+    F: FnOnce(&T): R
+>(self: &Self, f: F): R fails EcsError {
+    let res = try self.get_ref<T>();
+    return ok(f(res));
+}
+
+/// Runs `f` with an exclusive borrow of the live resource of type `T`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource No live resource of type `T` is present in the store.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Stored erased value did not match its registered `TypeId`.
+pub fn ResourceStore.with_write<
+    T,
+    R,
+    F: FnOnce(&mut T): R
+>(self: &mut Self, f: F): R fails EcsError {
+    let res = try self.get_mut<T>();
+    return ok(f(res));
+}
+
+/// Returns the number of live resource values currently stored.
+pub fn ResourceStore.len(self: &Self): usize {
+    return self.values.len();
+}
+
+/// Returns `true` when no live resource values are currently stored.
+pub fn ResourceStore.is_empty(self: &Self): bool {
+    return self.values.is_empty();
+}
+
+/// Drops all live resource values while preserving registered dense `ResourceId`s.
+pub fn ResourceStore.clear(self: &mut Self) {
+    self.values.clear();
+}
+
+struct TimeRes {
+    dt: f32;
+}
+
+struct ScoreRes {
+    points: i32;
+}
+
+struct DropTracked {
+    tag: i32;
+    drops: Shared<Cell<usize>>;
+}
+
+drop fn DropTracked(self: &mut DropTracked) {
+    let cell = self.drops.get();
+    cell.set(cell.get() + 1);
+}
+
+fn hash_resource_id(id: ResourceId): u64 {
+    var hasher = SipHash13.new();
+    id.hash(&mut hasher);
+    return hasher.finish();
+}
+
+fn assert_id_eq(opt: ResourceId?, expected: ResourceId) {
+    if let actual = opt {
+        assert(actual == expected);
+    } else {
+        assert(false);
+    }
+}
+
+fn expect_id(res: Result<ResourceId, EcsError>): ResourceId {
+    match res {
+        ok(v) => {
+            return v;
+        }
+        err(_e) => {
+            assert(false);
+            return ResourceId { raw: 0 };
+        }
+    }
+}
+
+fn expect_ok_void(res: Result<void, EcsError>) {
+    match res {
+        ok() => {}
+        err(_e) => {
+            assert(false);
+        }
+    }
+}
+
+test "register_id idempotent dense ids and contains_id" {
+    var store = ResourceStore.new();
+    assert(store.is_empty());
+    assert(store.len() == 0);
+    assert(store.id_of<TimeRes>() == null);
+    assert(!store.contains<TimeRes>());
+    assert(!store.contains_id(ResourceId { raw: 0 }));
+
+    let time_id = expect_id(store.register_id<TimeRes>());
+    let time_id_again = expect_id(store.register_id<TimeRes>());
+    let score_id = expect_id(store.register_id<ScoreRes>());
+    assert(time_id.raw == 0);
+    assert(time_id_again == time_id);
+    assert(score_id.raw == 1);
+    assert(time_id != score_id);
+    assert(hash_resource_id(time_id) == hash_resource_id(time_id_again));
+    assert_id_eq(store.id_of<TimeRes>(), time_id);
+    assert_id_eq(store.id_of<ScoreRes>(), score_id);
+    assert(!store.contains<TimeRes>());
+    assert(!store.contains_id(time_id));
+    assert(!store.contains_id(score_id));
+    assert(!store.contains_id(ResourceId { raw: 99 }));
+    assert(store.is_empty());
+
+    let inserted_id = expect_id(store.insert(TimeRes { dt: 0.5 }));
+    assert(inserted_id == time_id);
+    assert(store.len() == 1);
+    assert(!store.is_empty());
+    assert(store.contains<TimeRes>());
+    assert(store.contains_id(time_id));
+    assert(!store.contains_id(score_id));
+}
+
+test "duplicate insert drops non-copy value exactly once" {
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    var store = ResourceStore.new();
+    let id = expect_id(store.insert(DropTracked { tag: 10, drops: drops.clone() }));
+    assert(store.contains_id(id));
+    assert(drops.get().get() == 0);
+
+    match store.insert(DropTracked { tag: 20, drops: drops.clone() }) {
+        ok(_dup_id) => {
+            assert(false);
+        }
+        err(e) => {
+            assert(e == EcsError.duplicate_resource);
+        }
+    }
+    assert(drops.get().get() == 1);
+    assert(store.len() == 1);
+    match store.get_ref<DropTracked>() {
+        ok(r) => {
+            assert(r.tag == 10);
+        }
+        err(_e) => {
+            assert(false);
+        }
+    }
+
+    store.clear();
+    assert(store.is_empty());
+    assert(!store.contains_id(id));
+    assert(drops.get().get() == 2);
+}
+
+test "replace drops old value once and rejects missing resource" {
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    var store = ResourceStore.new();
+
+    match store.replace(DropTracked { tag: 1, drops: drops.clone() }) {
+        ok() => {
+            assert(false);
+        }
+        err(e) => {
+            assert(e == EcsError.missing_resource);
+        }
+    }
+    assert(drops.get().get() == 1);
+
+    let id = expect_id(store.insert(DropTracked { tag: 100, drops: drops.clone() }));
+    assert(drops.get().get() == 1);
+
+    expect_ok_void(store.replace(DropTracked { tag: 200, drops: drops.clone() }));
+    assert(drops.get().get() == 2);
+    assert(store.len() == 1);
+    assert(store.contains_id(id));
+    match store.get_ref<DropTracked>() {
+        ok(r) => {
+            assert(r.tag == 200);
+        }
+        err(_e) => {
+            assert(false);
+        }
+    }
+
+    store.clear();
+    assert(drops.get().get() == 3);
+}
+
+test "remove transfers ownership and preserves dense id" {
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    var store = ResourceStore.new();
+    let id = expect_id(store.insert(DropTracked { tag: 77, drops: drops.clone() }));
+
+    match store.remove<DropTracked>() {
+        ok(taken) => {
+            assert(taken.tag == 77);
+            assert(drops.get().get() == 0);
+            assert(store.is_empty());
+            assert(!store.contains<DropTracked>());
+            assert(!store.contains_id(id));
+            assert_id_eq(store.id_of<DropTracked>(), id);
+            discard move taken;
+        }
+        err(_e) => {
+            assert(false);
+        }
+    }
+    assert(drops.get().get() == 1);
+
+    match store.remove<DropTracked>() {
+        ok(_v) => {
+            assert(false);
+        }
+        err(e) => {
+            assert(e == EcsError.missing_resource);
+        }
+    }
+
+    let id2 = expect_id(store.insert(DropTracked { tag: 88, drops: drops.clone() }));
+    assert(id2 == id);
+    assert(store.contains_id(id));
+    match store.get_ref<DropTracked>() {
+        ok(r) => {
+            assert(r.tag == 88);
+        }
+        err(_e) => {
+            assert(false);
+        }
+    }
+    store.clear();
+    assert(drops.get().get() == 2);
+}
+
+test "missing lookups and scoped with_read with_write" {
+    var store = ResourceStore.new();
+
+    match store.get_ref<ScoreRes>() {
+        ok(_v) => {
+            assert(false);
+        }
+        err(e) => {
+            assert(e == EcsError.missing_resource);
+        }
+    }
+
+    match store.get_mut<ScoreRes>() {
+        ok(_v) => {
+            assert(false);
+        }
+        err(e) => {
+            assert(e == EcsError.missing_resource);
+        }
+    }
+
+    match store.with_read(
+        fn(s: &ScoreRes): i32 {
+            return s.points;
+        }
+    ) {
+        ok(_v) => {
+            assert(false);
+        }
+        err(e) => {
+            assert(e == EcsError.missing_resource);
+        }
+    }
+
+    match store.with_write(
+        fn(s: &mut ScoreRes): i32 {
+            s.points = 1;
+            return s.points;
+        }
+    ) {
+        ok(_v) => {
+            assert(false);
+        }
+        err(e) => {
+            assert(e == EcsError.missing_resource);
+        }
+    }
+
+    let id = expect_id(store.insert(ScoreRes { points: 5 }));
+    assert(store.contains_id(id));
+
+    match store.with_write(
+        fn(s: &mut ScoreRes): i32 {
+            let old = s.points;
+            s.points = old + 10;
+            return old;
+        }
+    ) {
+        ok(prev) => {
+            assert(prev == 5);
+        }
+        err(_e) => {
+            assert(false);
+        }
+    }
+
+    match store.with_read(
+        fn(s: &ScoreRes): i32 {
+            return s.points * 2;
+        }
+    ) {
+        ok(doubled) => {
+            assert(doubled == 30);
+        }
+        err(_e) => {
+            assert(false);
+        }
+    }
+
+    match store.get_mut<ScoreRes>() {
+        ok(m) => {
+            assert(m.points == 15);
+            m.points = 42;
+        }
+        err(_e) => {
+            assert(false);
+        }
+    }
+
+    match store.get_ref<ScoreRes>() {
+        ok(r) => {
+            assert(r.points == 42);
+        }
+        err(_e) => {
+            assert(false);
+        }
+    }
+}
+
+test "clear drops multiple non-copy resources cleanly" {
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    var store = ResourceStore.new();
+    let id_a = expect_id(store.insert(DropTracked { tag: 1, drops: drops.clone() }));
+    let id_b = expect_id(store.insert(ScoreRes { points: 9 }));
+    let id_c = expect_id(store.insert(TimeRes { dt: 1.0 }));
+    assert(store.len() == 3);
+    assert(store.contains_id(id_a));
+    assert(store.contains_id(id_b));
+    assert(store.contains_id(id_c));
+
+    store.clear();
+    assert(store.len() == 0);
+    assert(store.is_empty());
+    assert(!store.contains_id(id_a));
+    assert(!store.contains_id(id_b));
+    assert(!store.contains_id(id_c));
+    assert(drops.get().get() == 1);
+    assert_id_eq(store.id_of<DropTracked>(), id_a);
+    assert_id_eq(store.id_of<ScoreRes>(), id_b);
+    assert_id_eq(store.id_of<TimeRes>(), id_c);
+}
