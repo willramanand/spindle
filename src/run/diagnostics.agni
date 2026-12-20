@@ -1,0 +1,456 @@
+/// Diagnostics, execution counters, command rejection reporting, and schedule inspection metadata.
+module run::diagnostics;
+
+import std::collection::ArrayList;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+
+/// Maximum number of command rejection samples retained in a `FlushReport`.
+pub const MAX_REJECTION_SAMPLES: usize = 16;
+
+/// Cumulative execution and structural counters tracked for a world.
+pub struct WorldCounters impl ops::Eq, Copy {
+    /// Total number of archetype layouts matched by queries.
+    pub matched_layouts: u64;
+    /// Total number of storage blocks visited during iteration.
+    pub visited_blocks: u64;
+    /// Total number of entity rows visited during iteration.
+    pub visited_rows: u64;
+    /// Total number of structural entity migrations performed.
+    pub migrations: u64;
+    /// Total number of stale or invalid entity handle lookups.
+    pub handle_failures: u64;
+    /// Total number of query layout cache refreshes.
+    pub cache_refreshes: u64;
+    /// Total number of deferred commands queued.
+    pub commands_queued: u64;
+    /// Total number of deferred commands successfully applied.
+    pub commands_applied: u64;
+    /// Total number of deferred commands rejected during flush.
+    pub commands_rejected: u64;
+    /// Total number of schedule barriers flushed.
+    pub barriers_flushed: u64;
+}
+
+/// Creates a zero-initialized `WorldCounters`.
+pub fn WorldCounters.new(): Self {
+    return WorldCounters {
+        matched_layouts: 0,
+        visited_blocks: 0,
+        visited_rows: 0,
+        migrations: 0,
+        handle_failures: 0,
+        cache_refreshes: 0,
+        commands_queued: 0,
+        commands_applied: 0,
+        commands_rejected: 0,
+        barriers_flushed: 0,
+    };
+}
+
+/// Resets all counters to zero.
+pub fn WorldCounters.reset(self: &mut Self) {
+    self.matched_layouts = 0;
+    self.visited_blocks = 0;
+    self.visited_rows = 0;
+    self.migrations = 0;
+    self.handle_failures = 0;
+    self.cache_refreshes = 0;
+    self.commands_queued = 0;
+    self.commands_applied = 0;
+    self.commands_rejected = 0;
+    self.barriers_flushed = 0;
+}
+
+/// Compares two `WorldCounters` values field by field.
+pub fn WorldCounters.eq(self: &Self, other: &Self): bool {
+    return self.matched_layouts == other.matched_layouts &&
+        self.visited_blocks == other.visited_blocks && self.visited_rows == other.visited_rows &&
+        self.migrations == other.migrations && self.handle_failures == other.handle_failures &&
+        self.cache_refreshes == other.cache_refreshes &&
+        self.commands_queued == other.commands_queued &&
+        self.commands_applied == other.commands_applied &&
+        self.commands_rejected == other.commands_rejected &&
+        self.barriers_flushed == other.barriers_flushed;
+}
+
+/// Reason a deferred command was rejected during barrier flush.
+pub enum CommandRejectKind impl ops::Eq, Copy {
+    /// Target entity handle is dead or has a stale generation.
+    stale_entity,
+    /// Target entity belongs to a different world instance.
+    wrong_world,
+    /// Component being inserted already exists on the entity.
+    component_duplicate,
+    /// Component being accessed or removed is not present on the entity.
+    component_absent,
+    /// Backing storage failed to allocate or grow for the command.
+    capacity_failure,
+    /// Command operation kind is not supported in this context.
+    unsupported_op,
+}
+
+/// Compares two `CommandRejectKind` variants for equality.
+pub fn CommandRejectKind.eq(self: &Self, other: &Self): bool {
+    match (*self) {
+        .stale_entity => {
+            match (*other) {
+                .stale_entity => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        .wrong_world => {
+            match (*other) {
+                .wrong_world => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        .component_duplicate => {
+            match (*other) {
+                .component_duplicate => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        .component_absent => {
+            match (*other) {
+                .component_absent => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        .capacity_failure => {
+            match (*other) {
+                .capacity_failure => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        .unsupported_op => {
+            match (*other) {
+                .unsupported_op => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+    }
+}
+
+/// Returns a human-readable description for this rejection kind.
+pub fn CommandRejectKind.description(self: &Self): StringView {
+    match (*self) {
+        .stale_entity => {
+            return "stale entity handle";
+        },
+        .wrong_world => {
+            return "entity belongs to a different world";
+        },
+        .component_duplicate => {
+            return "component already present on entity";
+        },
+        .component_absent => {
+            return "component absent from entity";
+        },
+        .capacity_failure => {
+            return "storage capacity failure";
+        },
+        .unsupported_op => {
+            return "unsupported command operation";
+        },
+    }
+}
+
+/// Diagnostic record for a single rejected deferred command.
+pub struct CommandRejection impl ops::Eq, Copy {
+    /// Zero-based command ordinal within the flushed buffer.
+    pub ordinal: u64;
+    /// Reason the command was rejected.
+    pub kind: CommandRejectKind;
+    /// Expected world identifier for the command target.
+    pub expected_world_id: u64;
+    /// Actual world identifier observed on the command target.
+    pub actual_world_id: u64;
+}
+
+/// Compares two `CommandRejection` records field by field.
+pub fn CommandRejection.eq(self: &Self, other: &Self): bool {
+    return self.ordinal == other.ordinal && self.kind.eq(&other.kind) &&
+        self.expected_world_id == other.expected_world_id &&
+        self.actual_world_id == other.actual_world_id;
+}
+
+/// Summary report produced after flushing a deferred command buffer.
+pub struct FlushReport {
+    /// Number of commands successfully applied.
+    pub applied: u64;
+    /// Number of commands rejected.
+    pub rejected: u64;
+    /// Ordinal of the command that caused a fatal abort, if any.
+    pub failed_at_ordinal: u64?;
+    /// Bounded sample of recorded rejections (up to `MAX_REJECTION_SAMPLES`).
+    pub samples: ArrayList<CommandRejection>;
+}
+
+/// Creates an empty `FlushReport`.
+pub fn FlushReport.new(): Self {
+    return FlushReport {
+        applied: 0,
+        rejected: 0,
+        failed_at_ordinal: null,
+        samples: ArrayList<CommandRejection>.new(),
+    };
+}
+
+/// Returns `true` when no commands were rejected and no fatal failure occurred.
+pub fn FlushReport.is_clean(self: &Self): bool {
+    return self.rejected == 0 && self.failed_at_ordinal == null;
+}
+
+/// Records one successfully applied command.
+pub fn FlushReport.record_applied(self: &mut Self) {
+    self.applied = self.applied + 1;
+}
+
+/// Records a rejected command, keeping at most `MAX_REJECTION_SAMPLES` samples.
+pub fn FlushReport.record_rejection(self: &mut Self, rej: CommandRejection) {
+    self.rejected = self.rejected + 1;
+    if (self.samples.len() < MAX_REJECTION_SAMPLES) {
+        self.samples.push(rej);
+    }
+}
+
+/// Records a fatal command failure at `ordinal` along with its rejection detail.
+pub fn FlushReport.record_fatal(self: &mut Self, ordinal: u64, rej: CommandRejection) {
+    self.failed_at_ordinal = ordinal;
+    self.record_rejection(rej);
+}
+
+/// Access mode declared by a system for scheduling and conflict analysis.
+pub enum AccessMode impl ops::Eq, Copy {
+    /// Shared read-only access.
+    read,
+    /// Exclusive mutable access.
+    write,
+    /// Deferred structural command buffer access.
+    commands,
+    /// Exclusive full-world access.
+    exclusive_world,
+}
+
+/// Compares two `AccessMode` variants for equality.
+pub fn AccessMode.eq(self: &Self, other: &Self): bool {
+    match (*self) {
+        .read => {
+            match (*other) {
+                .read => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        .write => {
+            match (*other) {
+                .write => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        .commands => {
+            match (*other) {
+                .commands => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        .exclusive_world => {
+            match (*other) {
+                .exclusive_world => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+    }
+}
+
+/// Configuration controlling execution trace event capture.
+pub struct TraceConfig impl ops::Eq, Copy {
+    /// Whether trace event capture is enabled.
+    pub enabled: bool;
+    /// Maximum number of trace events to retain when enabled.
+    pub max_events: usize;
+}
+
+/// Returns a disabled `TraceConfig` with zero event capacity.
+pub fn TraceConfig.disabled(): Self {
+    return TraceConfig { enabled: false, max_events: 0, };
+}
+
+/// Returns an enabled `TraceConfig` retaining at most `limit` events.
+pub fn TraceConfig.enabled_with_limit(limit: usize): Self {
+    return TraceConfig { enabled: true, max_events: limit, };
+}
+
+/// Compares two `TraceConfig` values field by field.
+pub fn TraceConfig.eq(self: &Self, other: &Self): bool {
+    return self.enabled == other.enabled && self.max_events == other.max_events;
+}
+
+/// Static inspection metadata describing a registered system.
+pub struct SystemSummary {
+    /// Stable numeric system identifier.
+    pub id: u32;
+    /// Human-readable system name.
+    pub name: String;
+    /// Index of the phase containing this system.
+    pub phase_index: u32;
+    /// Component type IDs read by this system.
+    pub reads: ArrayList<u32>;
+    /// Component type IDs written by this system.
+    pub writes: ArrayList<u32>;
+    /// Resource type IDs read by this system.
+    pub read_resources: ArrayList<u32>;
+    /// Resource type IDs written by this system.
+    pub write_resources: ArrayList<u32>;
+    /// Whether the system queues deferred commands.
+    pub uses_commands: bool;
+    /// Whether the system requires exclusive world access.
+    pub is_exclusive: bool;
+}
+
+/// Static inspection metadata describing a schedule phase.
+pub struct PhaseSummary {
+    /// Zero-based phase index in schedule order.
+    pub index: u32;
+    /// Human-readable phase name.
+    pub name: String;
+    /// Ordered list of system IDs executing in this phase.
+    pub system_order: ArrayList<u32>;
+    /// Whether a command barrier is flushed after this phase completes.
+    pub has_barrier_after: bool;
+    /// Number of deterministic tie-break warnings emitted when ordering this phase.
+    pub tie_break_warnings: u32;
+}
+
+/// Full inspection snapshot of a compiled schedule.
+pub struct ScheduleInspection {
+    /// Ordered phase summaries in the schedule.
+    pub phases: ArrayList<PhaseSummary>;
+    /// Summaries for all systems registered in the schedule.
+    pub systems: ArrayList<SystemSummary>;
+}
+
+test "world counters new and reset" {
+    var c = WorldCounters.new();
+    let zero = WorldCounters.new();
+    assert(c == zero);
+    c.matched_layouts = 2;
+    c.visited_blocks = 5;
+    c.visited_rows = 42;
+    c.migrations = 3;
+    c.handle_failures = 1;
+    c.cache_refreshes = 4;
+    c.commands_queued = 9;
+    c.commands_applied = 8;
+    c.commands_rejected = 1;
+    c.barriers_flushed = 2;
+    assert(c != zero);
+    c.reset();
+    assert(c == zero);
+}
+
+test "flush report clean rejection cap and fatal" {
+    var report = FlushReport.new();
+    assert(report.is_clean());
+    report.record_applied();
+    assert(report.applied == 1);
+    assert(report.is_clean());
+
+    var i: u64 = 0;
+    while (i < 20) {
+        report.record_rejection(
+            CommandRejection {
+                ordinal: i,
+                kind: CommandRejectKind.stale_entity,
+                expected_world_id: 1,
+                actual_world_id: 1,
+            }
+        );
+        i = i + 1;
+    }
+    assert(!report.is_clean());
+    assert(report.rejected == 20);
+    assert(report.samples.len() == MAX_REJECTION_SAMPLES);
+    assert(report.samples[0].ordinal == 0);
+    assert(report.samples[15].ordinal == 15);
+    assert(report.failed_at_ordinal == null);
+
+    var fatal_report = FlushReport.new();
+    let fatal_rej = CommandRejection {
+        ordinal: 7,
+        kind: CommandRejectKind.wrong_world,
+        expected_world_id: 1,
+        actual_world_id: 2,
+    };
+    fatal_report.record_fatal(7, fatal_rej);
+    assert(!fatal_report.is_clean());
+    assert(fatal_report.rejected == 1);
+    if let ord = fatal_report.failed_at_ordinal {
+        assert(ord == 7);
+    } else {
+        assert(false);
+    }
+    assert(fatal_report.samples.len() == 1);
+    assert(fatal_report.samples[0] == fatal_rej);
+    assert(fatal_rej.kind.description() == "entity belongs to a different world");
+}
+
+test "trace config and access mode" {
+    let off = TraceConfig.disabled();
+    let on = TraceConfig.enabled_with_limit(128);
+    assert(!off.enabled);
+    assert(off.max_events == 0);
+    assert(on.enabled);
+    assert(on.max_events == 128);
+    assert(off != on);
+    assert(on == TraceConfig.enabled_with_limit(128));
+
+    let r = AccessMode.read;
+    let w = AccessMode.write;
+    let cmd = AccessMode.commands;
+    let ex = AccessMode.exclusive_world;
+    assert(r == AccessMode.read);
+    assert(r != w);
+    assert(cmd != ex);
+}

@@ -1,0 +1,9 @@
+/// External consumer smoke test importing `spindle`.
+module consumer_smoke;
+
+import spindle;
+
+/// Entry point verifying `spindle` resolves and links as a path dependency.
+fn main(): i32 {
+    return 0;
+}

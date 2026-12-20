@@ -1,0 +1,99 @@
+/// Probe P5: Non-Copy drop-counted element lifecycle in ArrayList and Any-erased transfer.
+module p5_lifecycle;
+
+import std::any::Any;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::io;
+import std::memory::AllocError;
+
+static DROPS: Atomic<u32> = Atomic<u32>.new(0);
+
+struct Tracked {
+    id: u32;
+}
+
+Tracked impl not Copy;
+
+drop fn Tracked(self: &mut Tracked) {
+    let _prev = DROPS.fetch_add_wrapping(1);
+    let _id = self.id;
+}
+
+fn is_ok_void(r: Result<void, AllocError>): bool {
+    return match r {
+        ok() => true,
+        err(_e) => false,
+    };
+}
+
+fn drops(): u32 {
+    return DROPS.load();
+}
+
+fn main() {
+    {
+        var list = ArrayList<Tracked>.new();
+        let reserved = list.try_reserve(4);
+        assert(is_ok_void(reserved), "try_reserve failed");
+        assert(list.capacity() >= 4, "capacity < 4");
+        assert(drops() == 0, "unexpected drop after reserve");
+
+        list.push_within_capacity(Tracked { id: 1 });
+        list.push_within_capacity(Tracked { id: 2 });
+        list.push_within_capacity(Tracked { id: 3 });
+        assert(list.len() == 3, "expected len 3");
+        assert(drops() == 0, "unexpected drop after push_within_capacity");
+
+        // swap_remove drops the removed value when discarded.
+        {
+            let removed = list.swap_remove(0);
+            assert(removed.id == 1, "expected removed id 1");
+        }
+        assert(list.len() == 2, "expected len 2 after swap_remove");
+        assert(list[0].id == 3, "expected id 3 swapped into slot 0");
+        assert(list[1].id == 2, "expected id 2 at slot 1");
+        assert(drops() == 1, "expected exactly 1 drop after swap_remove");
+
+        // In-place replacement drops old element exactly once.
+        list[0] = Tracked { id: 30 };
+        assert(list[0].id == 30, "expected id 30 after replacement");
+        assert(drops() == 2, "expected exactly 2 drops after replacement");
+
+        // Erase two lists into Any and transfer one element via swap_remove + push_within_capacity.
+        var src_raw = ArrayList<Tracked>.new();
+        assert(is_ok_void(src_raw.try_reserve(2)), "src try_reserve failed");
+        src_raw.push_within_capacity(Tracked { id: 10 });
+        src_raw.push_within_capacity(Tracked { id: 20 });
+
+        var dst_raw = ArrayList<Tracked>.new();
+        assert(is_ok_void(dst_raw.try_reserve(2)), "dst try_reserve failed");
+        dst_raw.push_within_capacity(Tracked { id: 100 });
+
+        var src_any = Any.new<ArrayList<Tracked>>(move src_raw);
+        var dst_any = Any.new<ArrayList<Tracked>>(move dst_raw);
+        assert(drops() == 2, "unexpected drop while boxing into Any");
+
+        if let s = src_any.downcast_mut<ArrayList<Tracked>>() {
+            if let d = dst_any.downcast_mut<ArrayList<Tracked>>() {
+                let moved = s.swap_remove(0);
+                assert(moved.id == 10, "expected moved id 10");
+                d.push_within_capacity(move moved);
+                assert(s.len() == 1, "expected src len 1");
+                assert(s[0].id == 20, "expected src[0].id == 20");
+                assert(d.len() == 2, "expected dst len 2");
+                assert(d[1].id == 10, "expected dst[1].id == 10");
+            } else {
+                assert(false, "dst downcast_mut failed");
+            }
+        } else {
+            assert(false, "src downcast_mut failed");
+        }
+        assert(drops() == 2, "unexpected drop during Any-erased transfer");
+    }
+
+    // Total live Tracked created without replacement: 2 (list) + 2 (src_any) + 1 (dst_any) = 5.
+    // Plus 1 swap_removed (id 1) + 1 replaced (id 3) = 7 total drops.
+    assert(drops() == 7, "expected exactly 7 total drops at scope exit");
+    discard io::println("P5_PASS: drops=7");
+}

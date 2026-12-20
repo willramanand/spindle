@@ -1,0 +1,71 @@
+/// Probe P3: `ArrayList<Item>` erased inside `std::any::Any`.
+module p3_any_column;
+
+import std::any::Any;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+
+static DROP_COUNT: Atomic<i32> = Atomic.new(0);
+
+struct Item {
+    pub id: i32;
+}
+
+drop fn Item(self: &mut Item) {
+    if (self.id >= 0) {
+        DROP_COUNT.fetch_add_wrapping_explicit(1, .relaxed);
+    }
+}
+
+fn exercise_column(): bool {
+    var col = ArrayList<Item>.with_capacity(2);
+    let initial_cap = col.capacity();
+    col.push(Item { id: 1 });
+    col.push(Item { id: 2 });
+
+    var erased = Any.new<ArrayList<Item>>(move col);
+
+    if (erased.downcast_ref<ArrayList<i32>>() != null) {
+        return false;
+    }
+    if (erased.downcast_mut<ArrayList<i32>>() != null) {
+        return false;
+    }
+
+    if let c = erased.downcast_mut<ArrayList<Item>>() {
+        var i: i32 = 3;
+        while (i <= 20) {
+            c.push(Item { id: i });
+            i += 1;
+        }
+        if (c.len() != 20 || c.capacity() <= initial_cap) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if let c = erased.downcast_ref<ArrayList<Item>>() {
+        if (c.len() != 20 || c[0].id != 1 || c[19].id != 20) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (DROP_COUNT.load_explicit(.relaxed) != 0) {
+        return false;
+    }
+    return true;
+}
+
+fn main(): i32 {
+    DROP_COUNT.store_explicit(0, .relaxed);
+    if (!exercise_column()) {
+        return 1;
+    }
+    if (DROP_COUNT.load_explicit(.relaxed) != 20) {
+        return 2;
+    }
+    return 0;
+}

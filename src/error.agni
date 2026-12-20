@@ -1,0 +1,161 @@
+/// Error types returned by Spindle ECS operations.
+module error;
+
+import std::ops;
+import std::string::StringView;
+
+/// Error codes returned by fallible Spindle ECS operations.
+pub enum EcsError impl ops::Eq, Copy {
+    /// Entity handle is stale, retired, or otherwise not live.
+    invalid_entity,
+    /// Entity handle belongs to a different world instance.
+    wrong_world,
+    /// Requested component is not present on the entity or archetype.
+    component_absent,
+    /// Component type was specified or attached more than once.
+    component_duplicate,
+    /// Component type does not satisfy the requested storage requirements.
+    unsupported_storage,
+    /// Query or system declares conflicting access to the same component or resource.
+    conflicting_access,
+    /// Execution plan or query specification is structurally invalid.
+    invalid_plan,
+    /// Required resource is absent from the world.
+    missing_resource,
+    /// Resource of this type is already registered in the world.
+    duplicate_resource,
+    /// Deferred command targets an entity invalidated before flush.
+    stale_command,
+    /// Referenced schedule phase is unknown or invalid for the operation.
+    invalid_phase,
+    /// System ordering constraints contain a dependency cycle.
+    dependency_cycle,
+    /// Referenced system identifier is not registered in the schedule.
+    unknown_system,
+    /// Required synchronization barrier is missing between dependent stages.
+    missing_barrier,
+    /// Slot, index, or allocation size calculation exceeded representable bounds.
+    capacity_overflow,
+    /// Backing allocator failed to satisfy a memory request.
+    out_of_memory,
+    /// Unexpected internal ECS invariant violation.
+    internal_invariant,
+}
+
+fn error_code(err: EcsError): u32 {
+    match (err) {
+        .invalid_entity => {
+            return 0;
+        }
+        .wrong_world => {
+            return 1;
+        }
+        .component_absent => {
+            return 2;
+        }
+        .component_duplicate => {
+            return 3;
+        }
+        .unsupported_storage => {
+            return 4;
+        }
+        .conflicting_access => {
+            return 5;
+        }
+        .invalid_plan => {
+            return 6;
+        }
+        .missing_resource => {
+            return 7;
+        }
+        .duplicate_resource => {
+            return 8;
+        }
+        .stale_command => {
+            return 9;
+        }
+        .invalid_phase => {
+            return 10;
+        }
+        .dependency_cycle => {
+            return 11;
+        }
+        .unknown_system => {
+            return 12;
+        }
+        .missing_barrier => {
+            return 13;
+        }
+        .capacity_overflow => {
+            return 14;
+        }
+        .out_of_memory => {
+            return 15;
+        }
+        .internal_invariant => {
+            return 16;
+        }
+    }
+}
+
+/// Returns `true` when both errors represent the same variant.
+pub fn EcsError.eq(self: &Self, other: &Self): bool {
+    return error_code(*self) == error_code(*other);
+}
+
+/// Returns a static human-readable description for this error variant.
+pub fn EcsError.description(self: &Self): StringView {
+    match (*self) {
+        .invalid_entity => {
+            return "invalid or stale entity";
+        }
+        .wrong_world => {
+            return "entity belongs to a different world";
+        }
+        .component_absent => {
+            return "component absent";
+        }
+        .component_duplicate => {
+            return "duplicate component";
+        }
+        .unsupported_storage => {
+            return "unsupported component storage";
+        }
+        .conflicting_access => {
+            return "conflicting component or resource access";
+        }
+        .invalid_plan => {
+            return "invalid query or execution plan";
+        }
+        .missing_resource => {
+            return "missing resource";
+        }
+        .duplicate_resource => {
+            return "duplicate resource";
+        }
+        .stale_command => {
+            return "stale deferred command";
+        }
+        .invalid_phase => {
+            return "invalid schedule phase";
+        }
+        .dependency_cycle => {
+            return "system dependency cycle";
+        }
+        .unknown_system => {
+            return "unknown system";
+        }
+        .missing_barrier => {
+            return "missing synchronization barrier";
+        }
+        .capacity_overflow => {
+            return "capacity overflow";
+        }
+        .out_of_memory => {
+            return "out of memory";
+        }
+        .internal_invariant => {
+            return "internal invariant violation";
+        }
+    }
+}

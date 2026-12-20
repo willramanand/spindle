@@ -1,0 +1,186 @@
+/// Entity identifiers, archetype locations, and generational entity directory.
+module entity;
+
+import error::EcsError;
+import std::collection::{Handle, Store};
+import std::hash;
+import std::hash::SipHash13;
+import std::memory::core::AllocError;
+import std::ops;
+
+fn map_alloc_error(e: AllocError): EcsError {
+    match (e) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+/// Storage coordinates for a live entity within a world's archetype tables.
+pub struct Location impl ops::Eq, Copy, Plain {
+    /// Archetype table index owning the entity.
+    pub archetype_id: u32;
+    /// Block index within the archetype.
+    pub block_id: u32;
+    /// Row index within the block.
+    pub row: u32;
+}
+
+/// Returns `true` when both locations name the same archetype, block, and row.
+pub fn Location.eq(self: &Self, other: &Self): bool {
+    return self.archetype_id == other.archetype_id && self.block_id == other.block_id &&
+        self.row == other.row;
+}
+
+/// Opaque generational entity identifier bound to a specific world directory.
+pub struct Entity impl ops::Eq, hash::Hash, Copy, Plain {
+    handle: Handle<Location>;
+}
+
+/// Returns the owning world directory identifier encoded in this entity (for diagnostics).
+pub fn Entity.world_id(self: Self): u64 {
+    return self.handle.store_id();
+}
+
+/// Returns `true` when both entities share the same world id, slot index, and generation.
+pub fn Entity.eq(self: &Self, other: &Self): bool {
+    return self.handle == other.handle;
+}
+
+/// Feeds the entity's identity into `state`.
+pub fn Entity.hash(self: &Self, state: &mut SipHash13) {
+    self.handle.hash(state);
+}
+
+/// Generational table mapping live `Entity` handles to their current `Location`.
+pub struct EntityDirectory {
+    store: Store<Location>;
+}
+
+/// Creates an empty entity directory on the global heap.
+pub fn EntityDirectory.new(): Self {
+    return EntityDirectory { store: Store<Location>.new() };
+}
+
+/// Creates an empty entity directory whose new slots begin at generation `gen`.
+pub fn EntityDirectory.with_first_generation(gen: u32): Self {
+    return EntityDirectory { store: Store<Location>.with_first_generation(gen) };
+}
+
+/// Returns the process-unique identity of this directory's backing store.
+pub fn EntityDirectory.world_id(self: &Self): u64 {
+    return self.store.id();
+}
+
+/// Returns the number of currently live entities in this directory.
+pub fn EntityDirectory.len(self: &Self): usize {
+    return self.store.len();
+}
+
+/// Returns `true` when no entities are currently live in this directory.
+pub fn EntityDirectory.is_empty(self: &Self): bool {
+    return self.store.is_empty();
+}
+
+/// Returns the number of slots permanently retired after reaching maximum generation.
+pub fn EntityDirectory.retired_count(self: &Self): usize {
+    return self.store.retired_count();
+}
+
+/// Returns `true` when `e` refers to a currently live entity in this directory.
+pub fn EntityDirectory.alive(self: &Self, e: Entity): bool {
+    return self.store.contains(e.handle);
+}
+
+/// Returns `true` when `e` was issued by this directory, regardless of liveness.
+pub fn EntityDirectory.belongs_to_world(self: &Self, e: Entity): bool {
+    return e.handle.store_id() == self.store.id();
+}
+
+/// Reserves slot capacity for at least `additional` further entity insertions.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Slot capacity would exceed store bounds or overflow layout size.
+/// @fails out_of_memory Backing allocator failed to allocate or grow the slot table.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn EntityDirectory.try_reserve(self: &mut Self, additional: usize) fails EcsError {
+    match self.store.try_reserve(additional) {
+        ok() => {
+            return ok();
+        }
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+}
+
+/// Allocates a new entity handle pointing to `loc`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Slot capacity would exceed store bounds or overflow layout size.
+/// @fails out_of_memory Backing allocator failed to allocate or grow the slot table.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn EntityDirectory.try_insert(self: &mut Self, loc: Location): Entity fails EcsError {
+    match self.store.try_insert(loc) {
+        ok(h) => {
+            return ok(Entity { handle: h });
+        }
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+}
+
+/// Returns the current `Location` for `e`, or `null` if stale, retired, or foreign.
+pub fn EntityDirectory.get(self: &Self, e: Entity): Location? {
+    if let loc = self.store.get(e.handle) {
+        return *loc;
+    }
+    return null;
+}
+
+/// Updates the stored `Location` for a live entity `e`; returns `false` if invalid or foreign.
+pub fn EntityDirectory.set_location(self: &mut Self, e: Entity, loc: Location): bool {
+    if let slot = self.store.get_mut(e.handle) {
+        *slot = loc;
+        return true;
+    }
+    return false;
+}
+
+/// Removes `e` from the directory and returns its previous `Location`, or `null` if invalid.
+pub fn EntityDirectory.remove(self: &mut Self, e: Entity): Location? {
+    return self.store.remove(e.handle);
+}
+
+/// Removes all live entities, advancing or retiring slot generations while retaining capacity.
+pub fn EntityDirectory.clear(self: &mut Self) {
+    self.store.clear();
+}

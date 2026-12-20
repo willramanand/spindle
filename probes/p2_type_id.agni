@@ -1,0 +1,96 @@
+/// Probe P2: `reflect::type_id<T>()` and `TypeMap<u32>` identity rules.
+module p2_type_id;
+
+import std::reflect;
+import std::reflect::{TypeId, TypeMap};
+
+struct Pos {
+    pub x: f32;
+    pub y: f32;
+}
+
+struct Vel {
+    pub x: f32;
+    pub y: f32;
+}
+
+type PosAlias = Pos;
+
+struct Wrap<T> {
+    pub value: T;
+}
+
+fn main(): i32 {
+    let id_pos: TypeId = reflect::type_id<Pos>();
+    let id_vel: TypeId = reflect::type_id<Vel>();
+    let id_alias: TypeId = reflect::type_id<PosAlias>();
+    let id_wrap_i32: TypeId = reflect::type_id<Wrap<i32>>();
+    let id_wrap_u32: TypeId = reflect::type_id<Wrap<u32>>();
+
+    if (id_pos == id_vel) {
+        return 1;
+    }
+    if (id_pos != id_alias) {
+        return 2;
+    }
+    if (id_wrap_i32 == id_wrap_u32) {
+        return 3;
+    }
+
+    var map = TypeMap<u32>.new();
+    map.insert(id_pos, 10);
+    map.insert(id_vel, 20);
+    map.insert(id_wrap_i32, 30);
+    map.insert(id_wrap_u32, 40);
+
+    if (map.len() != 4) {
+        return 4;
+    }
+    if let v = map.get(id_alias) {
+        if (*v != 10) {
+            return 5;
+        }
+    } else {
+        return 6;
+    }
+    if let v = map.get(id_vel) {
+        if (*v != 20) {
+            return 7;
+        }
+    } else {
+        return 8;
+    }
+    if let v = map.get(id_wrap_i32) {
+        if (*v != 30) {
+            return 9;
+        }
+    } else {
+        return 10;
+    }
+    if let v = map.get(id_wrap_u32) {
+        if (*v != 40) {
+            return 11;
+        }
+    } else {
+        return 12;
+    }
+
+    if let prev = map.insert(id_alias, 99) {
+        if (prev != 10) {
+            return 13;
+        }
+    } else {
+        return 14;
+    }
+    if (map.len() != 4) {
+        return 15;
+    }
+    if let v = map.get(id_pos) {
+        if (*v != 99) {
+            return 16;
+        }
+    } else {
+        return 17;
+    }
+    return 0;
+}

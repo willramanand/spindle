@@ -1,0 +1,118 @@
+/// Probe P8: std::reflect and std::meta introspection capabilities in Agni v0.9.0.
+module p8_introspection;
+
+import std::io;
+import std::meta;
+import std::reflect;
+
+/// System tag annotation for testing function annotation reflection.
+@meta::annotation("fn")
+pub ref struct SysTag impl Copy {
+    /// System execution priority tag.
+    pub priority: i32;
+}
+
+reflect struct Sample {
+    pub x: f32;
+    pub y: i32;
+    secret: u8;
+}
+
+fn Sample.bump(self: &mut Sample, dx: f32) {
+    self.x = self.x + dx;
+}
+
+@p8_introspection::SysTag { priority: 7 }
+fn sample_system() {}
+
+fn sample_with_params(_a: &mut Sample, _b: &f32) {}
+
+fn main() {
+    // 1. Type identity and canonical name (works on any type).
+    let tid_a = reflect::type_id<Sample>();
+    let tid_b = reflect::type_id<Sample>();
+    let tid_f = reflect::type_id<f32>();
+    assert(tid_a == tid_b, "type_id deterministic");
+    assert(tid_a != tid_f, "type_id distinct");
+    let tname = reflect::type_name<Sample>();
+    assert(tname.bytes().len() > 0, "type_name non-empty");
+
+    // 2. Structural layout ID.
+    let lid_a = reflect::layout_id<Sample>();
+    let lid_b = reflect::layout_id<Sample>();
+    assert(lid_a == lid_b, "layout_id deterministic");
+
+    // 3. Runtime reflect struct descriptor: public fields only, size, align, offset, kind.
+    let sinfo = reflect::info<Sample>();
+    assert(sinfo.name() == "Sample", "StructInfo.name");
+    assert(sinfo.align >= 4, "StructInfo.align");
+    assert(sinfo.size >= 8, "StructInfo.size");
+
+    var fields = reflect::fields<Sample>();
+    var pub_count: usize = 0;
+    while (true) {
+        if let f = fields.next() {
+            pub_count += 1;
+            if (f.index == 0) {
+                assert(f.name() == "x", "field 0 name");
+                assert(f.kind() == reflect::FieldKind.f32, "field 0 kind");
+            }
+            if (f.index == 1) {
+                assert(f.name() == "y", "field 1 name");
+                assert(f.kind() == reflect::FieldKind.i32, "field 1 kind");
+            }
+        } else {
+            break;
+        }
+    }
+    assert(pub_count == 2, "only pub fields exposed");
+
+    // 4. Function annotation lookup: only accepts zero-arg fn() (no parameter introspection).
+    let tag = reflect::fn_annotation<SysTag>(sample_system);
+    assert(tag != null, "fn_annotation present");
+    if let t = tag {
+        assert(t.priority == 7, "fn_annotation priority");
+    }
+    let meta_has = meta::has_annotation<SysTag>(sample_system);
+    assert(meta_has, "meta::has_annotation present");
+    if let mt = meta::annotation<SysTag>(sample_system) {
+        assert(mt.priority == 7, "meta::annotation priority");
+    }
+
+    // 5. Compile-time meta::fields<T>() and meta::methods<T>().
+    var meta_field_count: usize = 0;
+    const for (mf in meta::fields<Sample>()) {
+        let _nm = mf.name();
+        meta_field_count += 1;
+    }
+    assert(meta_field_count == 3, "meta::fields sees all 3 fields");
+
+    var meta_method_count: usize = 0;
+    const for (mm in meta::methods<Sample>()) {
+        assert(mm.name() == "bump", "method name");
+        assert(mm.arity() == 2, "method arity");
+        assert(mm.has_receiver(), "method has_receiver");
+        meta_method_count += 1;
+    }
+    assert(meta_method_count == 1, "meta::methods sees Sample.bump");
+
+    // 6. Verify sample_with_params and Sample.bump are callable directly (sample_with_params cannot be passed to fn_annotation<T>(f: fn())).
+    var s = Sample { x: 1.0, y: 2, secret: 3 };
+    s.bump(0.5);
+    assert(s.x == 1.5, "Sample.bump applied");
+    let dt: f32 = 0.5;
+    sample_with_params(&mut s, &dt);
+
+    // Factual finding from Agni v0.9.0 std::reflect and std::meta:
+    // - std::reflect exposes: type_id, type_name, layout_id, info (size/align/name), fields (pub
+    //   only: index/offset/size/kind/optional/link_name/get/set), type_annotation,
+    //   variant_annotation, fn_annotation<A>(f: fn()).
+    // - std::meta exposes: of<T>(), fields<T>(), variants<E>(), methods<T>() (name/index/arity/
+    //   has_receiver/as_fn<F>/match_fn0..2), has_hidden<T>(), annotation<A>(f: fn()),
+    //   has_annotation<A>(f: fn()).
+    // - NEITHER std::reflect NOR std::meta exposes free-function parameter types or borrow modes
+    //   (&T vs &mut T vs by-value) for automatic ECS system signature binding.
+    discard io::println(
+        "P8_PASS: reflect(type_id,type_name,layout_id,info,fields,fn_annotation:fn())+meta(fields,methods,annotation:fn()); NO_FN_PARAM_INTROSPECTION"
+    );
+}

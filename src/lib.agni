@@ -1,2 +1,17 @@
 /// Spindle: Native Entity Component System for Agni.
 module spindle;
+
+pub import entity::{Entity, EntityDirectory, Location};
+pub import error::EcsError;
+pub import run::diagnostics::{
+    AccessMode,
+    CommandRejectKind,
+    CommandRejection,
+    FlushReport,
+    MAX_REJECTION_SAMPLES,
+    PhaseSummary,
+    ScheduleInspection,
+    SystemSummary,
+    TraceConfig,
+    WorldCounters,
+};

@@ -1,0 +1,163 @@
+/// Probe P6: Callables, generic Fn bounds, closures, and layout metrics.
+module p6_callables;
+
+import std::collection::ArrayList;
+import std::io;
+import std::memory;
+
+struct Position {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+struct Velocity {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+struct Step {
+    dt: f32;
+}
+
+struct Frozen {}
+
+fn integrate(p: &mut Position, v: &Velocity, s: &Step) {
+    p.x = p.x + v.x * s.dt;
+    p.y = p.y + v.y * s.dt;
+    p.z = p.z + v.z * s.dt;
+}
+
+fn integrate_batch(var ps: SliceMut<Position>, vs: Slice<Velocity>, s: &Step) {
+    assert(ps.len() == vs.len(), "batch length mismatch");
+    var i: usize = 0;
+    while (i < ps.len()) {
+        ps[i].x = ps[i].x + vs[i].x * s.dt;
+        ps[i].y = ps[i].y + vs[i].y * s.dt;
+        ps[i].z = ps[i].z + vs[i].z * s.dt;
+        i += 1;
+    }
+}
+
+// Note: Agni lint W0934 flags `Fn` as stricter than needed when `FnMut`/`FnOnce` suffice.
+fn run_rows<
+    P,
+    V,
+    C,
+    F: FnMut(&mut P, &V, &C)
+>(var ps: SliceMut<P>, vs: Slice<V>, ctx: &C, var f: F) {
+    assert(ps.len() == vs.len(), "rows length mismatch");
+    var i: usize = 0;
+    while (i < ps.len()) {
+        f(&mut ps[i], &vs[i], ctx);
+        i += 1;
+    }
+}
+
+fn run_batch<
+    P,
+    V,
+    C,
+    F: FnOnce(SliceMut<P>, Slice<V>, &C)
+>(ps: SliceMut<P>, vs: Slice<V>, ctx: &C, f: F) {
+    f(ps, vs, ctx);
+}
+
+fn approx(a: f32, b: f32): bool {
+    var d = a - b;
+    if (d < 0.0) {
+        d = -d;
+    }
+    return d < 0.0001;
+}
+
+fn main() {
+    let pos_size = memory::size_of<Position>();
+    let pos_align = memory::align_of<Position>();
+    let frz_size = memory::size_of<Frozen>();
+    let frz_align = memory::align_of<Frozen>();
+    assert(pos_size == 12, "Position size should be 12");
+    assert(pos_align == 4, "Position align should be 4");
+    assert(frz_size == 0, "Frozen ZST size should be 0");
+    assert(frz_align == 1, "Frozen ZST align should be 1");
+
+    var ps = ArrayList<Position>.new();
+    ps.push(Position { x: 1.0, y: 2.0, z: 3.0 });
+    ps.push(Position { x: 4.0, y: 5.0, z: 6.0 });
+
+    var vs = ArrayList<Velocity>.new();
+    vs.push(Velocity { x: 2.0, y: 0.0, z: -1.0 });
+    vs.push(Velocity { x: 0.0, y: 4.0, z: 2.0 });
+
+    let step = Step { dt: 0.5 };
+
+    // 1. Ordinary named function via run_rows
+    run_rows(ps.as_mut_slice(), vs.as_slice(), &step, integrate);
+    assert(
+        approx(ps[0].x, 2.0) && approx(ps[0].y, 2.0) && approx(ps[0].z, 2.5),
+        "named row p0"
+    );
+    assert(
+        approx(ps[1].x, 4.0) && approx(ps[1].y, 7.0) && approx(ps[1].z, 7.0),
+        "named row p1"
+    );
+
+    // 2. Closure via run_rows
+    let scale: f32 = 2.0;
+    run_rows(
+        ps.as_mut_slice(),
+        vs.as_slice(),
+        &step,
+        fn(p: &mut Position, v: &Velocity, s: &Step) {
+            p.x = p.x + v.x * s.dt * scale;
+            p.y = p.y + v.y * s.dt * scale;
+            p.z = p.z + v.z * s.dt * scale;
+        },
+    );
+    assert(
+        approx(ps[0].x, 4.0) && approx(ps[0].y, 2.0) && approx(ps[0].z, 1.5),
+        "closure row p0"
+    );
+    assert(
+        approx(ps[1].x, 4.0) && approx(ps[1].y, 11.0) && approx(ps[1].z, 9.0),
+        "closure row p1"
+    );
+
+    // 3. Ordinary named function via run_batch
+    run_batch(ps.as_mut_slice(), vs.as_slice(), &step, integrate_batch);
+    assert(
+        approx(ps[0].x, 5.0) && approx(ps[0].y, 2.0) && approx(ps[0].z, 1.0),
+        "named batch p0"
+    );
+    assert(
+        approx(ps[1].x, 4.0) && approx(ps[1].y, 13.0) && approx(ps[1].z, 10.0),
+        "named batch p1"
+    );
+
+    // 4. Capturing closure via run_batch
+    run_batch(
+        ps.as_mut_slice(),
+        vs.as_slice(),
+        &step,
+        fn(var p_slice: SliceMut<Position>, v_slice: Slice<Velocity>, s: &Step) {
+            var i: usize = 0;
+            while (i < p_slice.len()) {
+                p_slice[i].x = p_slice[i].x + v_slice[i].x * s.dt * scale;
+                p_slice[i].y = p_slice[i].y + v_slice[i].y * s.dt * scale;
+                p_slice[i].z = p_slice[i].z + v_slice[i].z * s.dt * scale;
+                i += 1;
+            }
+        },
+    );
+    assert(
+        approx(ps[0].x, 7.0) && approx(ps[0].y, 2.0) && approx(ps[0].z, 0.0),
+        "closure batch p0"
+    );
+    assert(
+        approx(ps[1].x, 4.0) && approx(ps[1].y, 17.0) && approx(ps[1].z, 12.0),
+        "closure batch p1"
+    );
+
+    discard io::println("P6_PASS: pos=12/4 frozen=0/1 named+closure rows+batch ok");
+}

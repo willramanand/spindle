@@ -1,0 +1,139 @@
+/// Probe P1: generational identity invariants for `Store<Loc>` and `Handle<Loc>`.
+module p1_identity;
+
+import std::collection::{Handle, Store};
+
+struct Loc {
+    pub archetype_id: u32;
+    pub block_id: u32;
+    pub row: u32;
+}
+
+fn check_basic_and_cross_store(): bool {
+    var a = Store<Loc>.new();
+    var b = Store<Loc>.new();
+
+    if (a.id() == b.id()) {
+        return false;
+    }
+
+    let h1: Handle<Loc> = a.insert(Loc { archetype_id: 1, block_id: 2, row: 3 });
+    let h2: Handle<Loc> = a.insert(Loc { archetype_id: 4, block_id: 5, row: 6 });
+    let hb: Handle<Loc> = b.insert(Loc { archetype_id: 9, block_id: 9, row: 9 });
+
+    if (a.len() != 2 || b.len() != 1) {
+        return false;
+    }
+    if (!a.contains(h1) || !a.contains(h2) || !b.contains(hb)) {
+        return false;
+    }
+    if (a.contains(hb) || b.contains(h1)) {
+        return false;
+    }
+    if (a.get(hb) != null || b.get(h1) != null) {
+        return false;
+    }
+    if (a.remove(hb) != null || b.remove(h1) != null) {
+        return false;
+    }
+
+    if let loc = a.get(h1) {
+        if (loc.archetype_id != 1 || loc.block_id != 2 || loc.row != 3) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if let removed = a.remove(h1) {
+        if (removed.archetype_id != 1 || removed.block_id != 2 || removed.row != 3) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (a.contains(h1) || a.get(h1) != null || a.remove(h1) != null) {
+        return false;
+    }
+
+    let h3 = a.insert(Loc { archetype_id: 7, block_id: 8, row: 9 });
+    if (h3.index() != h1.index() || h3.generation() != h1.generation() + 1) {
+        return false;
+    }
+    if (h3 == h1 || a.contains(h1) || !a.contains(h3)) {
+        return false;
+    }
+    if let loc3 = a.get(h3) {
+        if (loc3.archetype_id != 7 || loc3.block_id != 8 || loc3.row != 9) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    a.clear();
+    if (!a.is_empty() || a.len() != 0 || a.contains(h2) || a.contains(h3)) {
+        return false;
+    }
+
+    let h4 = a.insert(Loc { archetype_id: 11, block_id: 12, row: 13 });
+    let h5 = a.insert(Loc { archetype_id: 14, block_id: 15, row: 16 });
+    if (h4 == h2 || h4 == h3 || h5 == h2 || h5 == h3) {
+        return false;
+    }
+    if (a.contains(h2) || a.contains(h3)) {
+        return false;
+    }
+    if (a.get(h2) != null || a.get(h3) != null) {
+        return false;
+    }
+    if (!a.contains(h4) || !a.contains(h5) || a.len() != 2) {
+        return false;
+    }
+    return true;
+}
+
+fn check_generation_retirement(): bool {
+    var s = Store<Loc>.with_first_generation(0xFFFFFFFE);
+    let h0 = s.insert(Loc { archetype_id: 10, block_id: 0, row: 0 });
+    if (h0.generation() != 0xFFFFFFFE || s.retired_count() != 0) {
+        return false;
+    }
+    if (s.remove(h0) == null || s.retired_count() != 0) {
+        return false;
+    }
+
+    let h1 = s.insert(Loc { archetype_id: 10, block_id: 0, row: 1 });
+    if (h1.index() != h0.index() || h1.generation() != 0xFFFFFFFF) {
+        return false;
+    }
+    if (s.contains(h0) || !s.contains(h1)) {
+        return false;
+    }
+    if (s.remove(h1) == null || s.retired_count() != 1) {
+        return false;
+    }
+    if (s.contains(h0) || s.contains(h1)) {
+        return false;
+    }
+
+    let h2 = s.insert(Loc { archetype_id: 10, block_id: 0, row: 2 });
+    if (h2.index() == h0.index() || h2.generation() != 0xFFFFFFFE) {
+        return false;
+    }
+    if (s.retired_count() != 1 || s.len() != 1 || !s.contains(h2)) {
+        return false;
+    }
+    return true;
+}
+
+fn main(): i32 {
+    if (!check_basic_and_cross_store()) {
+        return 1;
+    }
+    if (!check_generation_retirement()) {
+        return 2;
+    }
+    return 0;
+}

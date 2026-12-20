@@ -1,0 +1,89 @@
+/// Probe P4: disjoint mutable column borrows from `ArrayList<Any>`.
+module p4_disjoint;
+
+import std::any::Any;
+import std::collection::ArrayList;
+
+struct Pos {
+    pub x: f32;
+    pub y: f32;
+}
+
+struct Vel {
+    pub dx: f32;
+    pub dy: f32;
+}
+
+fn integrate(pos: SliceMut<Pos>, vel: Slice<Vel>) {
+    var i: usize = 0;
+    while (i < pos.len()) {
+        pos[i].x += vel[i].dx;
+        pos[i].y += vel[i].dy;
+        i += 1;
+    }
+}
+
+fn main(): i32 {
+    var cols = ArrayList<Any>.new();
+
+    var pos_col = ArrayList<Pos>.new();
+    pos_col.push(Pos { x: 1.0, y: 2.0 });
+    pos_col.push(Pos { x: 10.0, y: 20.0 });
+
+    var vel_col = ArrayList<Vel>.new();
+    vel_col.push(Vel { dx: 0.5, dy: -1.0 });
+    vel_col.push(Vel { dx: 2.0, dy: 3.0 });
+
+    cols.push(Any.new<ArrayList<Pos>>(move pos_col));
+    cols.push(Any.new<ArrayList<Vel>>(move vel_col));
+
+    if (cols.checked_get_two_mut(0, 0) != null) {
+        return 1;
+    }
+
+    if let pair = cols.checked_get_two_mut(0, 1) {
+        if let p = pair.first.downcast_mut<ArrayList<Pos>>() {
+            if let v = pair.second.downcast_ref<ArrayList<Vel>>() {
+                integrate(p.as_mut_slice(), v.as_slice());
+            } else {
+                return 2;
+            }
+        } else {
+            return 3;
+        }
+    } else {
+        return 4;
+    }
+
+    if let pair = cols.checked_get_two_mut(1, 0) {
+        if let v = pair.first.downcast_ref<ArrayList<Vel>>() {
+            if let p = pair.second.downcast_mut<ArrayList<Pos>>() {
+                integrate(p.as_mut_slice(), v.as_slice());
+            } else {
+                return 5;
+            }
+        } else {
+            return 6;
+        }
+    } else {
+        return 7;
+    }
+
+    var extra = ArrayList<Pos>.new();
+    extra.push(Pos { x: 99.0, y: 99.0 });
+    cols.push(Any.new<ArrayList<Pos>>(move extra));
+    if (cols.len() != 3) {
+        return 8;
+    }
+
+    if let p = cols[0].downcast_ref<ArrayList<Pos>>() {
+        if (
+            p[0].x != 2.0 || p[0].y != 0.0 || p[1].x != 14.0 || p[1].y != 26.0
+        ) {
+            return 9;
+        }
+    } else {
+        return 10;
+    }
+    return 0;
+}

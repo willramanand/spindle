@@ -1,0 +1,194 @@
+/// Probe P7: Type-erased ColumnOps vtable via generic fn make_column_ops<T: Owned>().
+module p7_binding;
+
+import std::any::Any;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::io;
+import std::memory::AllocError;
+
+static DROPS: Atomic<u32> = Atomic<u32>.new(0);
+
+struct Pos {
+    x: f32;
+    y: f32;
+}
+
+struct Tracked {
+    id: u32;
+}
+
+Tracked impl not Copy;
+
+drop fn Tracked(self: &mut Tracked) {
+    let _prev = DROPS.fetch_add_wrapping(1);
+    let _id = self.id;
+}
+
+fn is_ok_void(r: Result<void, AllocError>): bool {
+    return match r {
+        ok() => true,
+        err(_e) => false,
+    };
+}
+
+fn unwrap_any(res: Result<Any, AllocError>): Any {
+    match move res {
+        ok(v) => {
+            return v;
+        }
+        err(_e) => {
+            assert(false, "unexpected AllocError");
+            return Any.new<u8>(0);
+        }
+    }
+}
+
+fn drops(): u32 {
+    return DROPS.load();
+}
+
+// Note: Agni v0.9.0 rejects `fails E` in `fn(...)` type spellings (E0003), so the function pointer
+// fields use the desugared `Result<Any, AllocError>` and `Result<void, AllocError>` return types.
+struct ColumnOps {
+    create: fn(usize): Result<Any, AllocError>;
+    reserve: fn(&mut Any, usize): Result<void, AllocError>;
+    transfer_row: fn(&mut Any, &mut Any, usize): bool;
+    swap_remove_drop: fn(&mut Any, usize): bool;
+    len: fn(&Any): usize;
+    clear: fn(&mut Any);
+}
+
+fn col_create<T: Owned>(cap: usize): Any fails AllocError {
+    let list = try ArrayList<T>.try_with_capacity(cap);
+    return ok(Any.new<ArrayList<T>>(move list));
+}
+
+fn col_reserve<T: Owned>(col: &mut Any, additional: usize) fails AllocError {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        try list.try_reserve(additional);
+        return ok();
+    }
+    return err(AllocError.invalid_layout);
+}
+
+fn col_transfer_row<T: Owned>(src: &mut Any, dst: &mut Any, row: usize): bool {
+    // Validate BOTH src and dst types BEFORE moving anything out of src.
+    if (!src.is<ArrayList<T>>() || !dst.is<ArrayList<T>>()) {
+        return false;
+    }
+    if let s = src.downcast_mut<ArrayList<T>>() {
+        if (row >= s.len()) {
+            return false;
+        }
+        if let d = dst.downcast_mut<ArrayList<T>>() {
+            if (d.len() >= d.capacity()) {
+                return false;
+            }
+            let value = s.swap_remove(row);
+            d.push_within_capacity(move value);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn col_swap_remove_drop<T: Owned>(col: &mut Any, row: usize): bool {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        if (row >= list.len()) {
+            return false;
+        }
+        let _removed = list.swap_remove(row);
+        return true;
+    }
+    return false;
+}
+
+fn col_len<T: Owned>(col: &Any): usize {
+    if let list = col.downcast_ref<ArrayList<T>>() {
+        return list.len();
+    }
+    return 0;
+}
+
+fn col_clear<T: Owned>(col: &mut Any) {
+    if let list = col.downcast_mut<ArrayList<T>>() {
+        list.clear();
+    }
+}
+
+fn make_column_ops<T: Owned>(): ColumnOps {
+    return ColumnOps {
+        create: col_create<T>,
+        reserve: col_reserve<T>,
+        transfer_row: col_transfer_row<T>,
+        swap_remove_drop: col_swap_remove_drop<T>,
+        len: col_len<T>,
+        clear: col_clear<T>,
+    };
+}
+
+fn main() {
+    let pos_ops = make_column_ops<Pos>();
+    let trk_ops = make_column_ops<Tracked>();
+
+    // --- Copy struct (Pos) ---
+    var pos_src = unwrap_any(pos_ops.create(2));
+    var pos_dst = unwrap_any(pos_ops.create(2));
+    assert(is_ok_void(pos_ops.reserve(&mut pos_src, 4)), "pos reserve failed");
+    if let l = pos_src.downcast_mut<ArrayList<Pos>>() {
+        l.push_within_capacity(Pos { x: 1.0, y: 2.0 });
+        l.push_within_capacity(Pos { x: 3.0, y: 4.0 });
+    }
+    assert(pos_ops.len(&pos_src) == 2, "pos src len 2");
+    assert(pos_ops.transfer_row(&mut pos_src, &mut pos_dst, 0), "pos transfer ok");
+    assert(pos_ops.len(&pos_src) == 1 && pos_ops.len(&pos_dst) == 1, "pos lens 1/1");
+    assert(pos_ops.swap_remove_drop(&mut pos_dst, 0), "pos swap_remove_drop ok");
+    assert(pos_ops.len(&pos_dst) == 0, "pos dst len 0");
+    pos_ops.clear(&mut pos_src);
+    assert(pos_ops.len(&pos_src) == 0, "pos src cleared");
+
+    // --- Non-Copy drop-counted struct (Tracked) ---
+    {
+        var trk_src = unwrap_any(trk_ops.create(2));
+        var trk_dst = unwrap_any(trk_ops.create(2));
+        assert(is_ok_void(trk_ops.reserve(&mut trk_src, 4)), "trk reserve failed");
+        if let l = trk_src.downcast_mut<ArrayList<Tracked>>() {
+            l.push_within_capacity(Tracked { id: 10 });
+            l.push_within_capacity(Tracked { id: 20 });
+            l.push_within_capacity(Tracked { id: 30 });
+        }
+        assert(trk_ops.len(&trk_src) == 3, "trk src len 3");
+        assert(drops() == 0, "no drops yet");
+
+        // Reject transfer to WRONG dst type (pos_dst is ArrayList<Pos>, not ArrayList<Tracked>).
+        assert(
+            !trk_ops.transfer_row(&mut trk_src, &mut pos_dst, 0),
+            "mismatch must return false"
+        );
+        assert(trk_ops.len(&trk_src) == 3, "src untouched on mismatch");
+        assert(pos_ops.len(&pos_dst) == 0, "wrong dst untouched on mismatch");
+        assert(drops() == 0, "drop count unchanged on mismatch");
+
+        // Matching transfer moves row 0 (id 10) into trk_dst without dropping.
+        assert(trk_ops.transfer_row(&mut trk_src, &mut trk_dst, 0), "trk transfer ok");
+        assert(
+            trk_ops.len(&trk_src) == 2 && trk_ops.len(&trk_dst) == 1,
+            "trk lens 2/1"
+        );
+        assert(drops() == 0, "no drop on transfer");
+
+        // swap_remove_drop drops the removed element (id 10) once.
+        assert(trk_ops.swap_remove_drop(&mut trk_dst, 0), "trk swap_remove_drop ok");
+        assert(trk_ops.len(&trk_dst) == 0, "trk dst len 0");
+        assert(drops() == 1, "1 drop after swap_remove_drop");
+
+        // clear drops remaining 2 elements (id 30, id 20) once each.
+        trk_ops.clear(&mut trk_src);
+        assert(trk_ops.len(&trk_src) == 0, "trk src len 0");
+        assert(drops() == 3, "3 drops after clear");
+    }
+
+    assert(drops() == 3, "no double-drop after scope exit");
+    discard io::println("P7_PASS: copy+tracked ops, mismatch rejected untouched, drops=3");
+}

@@ -1,0 +1,23 @@
+format_version = 3
+root = 'p_72f577bba161eeb2f98e6be4c96677f1'
+
+[[packages]]
+declaration = '9c2b1165cfadb9a48a9f0fa5a730b28b'
+id = 'p_5b6edeba528799621b424c53ef40bbfb'
+name = 'spindle'
+path = '../..'
+source = 'path'
+version = '0.1.0'
+
+    [packages.dependencies]
+
+[[packages]]
+declaration = '4f8adb494bccc4803fe3410c78c3eb8f'
+id = 'p_72f577bba161eeb2f98e6be4c96677f1'
+name = 'consumer_smoke'
+path = '.'
+source = 'path'
+version = '0.1.0'
+
+    [packages.dependencies]
+    spindle = 'p_5b6edeba528799621b424c53ef40bbfb'

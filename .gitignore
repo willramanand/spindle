@@ -1,7 +1,10 @@
-/.agni/
-/.toolchain/
-/target/
+.agni/
+.toolchain/
+target/
 *.exe
 *.pdb
 *.obj
 *.ilk
+*.a
+*.o
+*.cxpkgmod

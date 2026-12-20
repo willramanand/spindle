@@ -1,0 +1,328 @@
+/// N0 baseline benchmark comparing direct SoA arrays against 32 KiB blocked SoA arrays.
+module bench::baseline_arrays;
+
+import std::collection::ArrayList;
+import std::hint;
+import std::io;
+import std::math;
+import std::random::splitmix::SplitMix64;
+import std::time::Instant;
+
+/// Fixed deterministic PRNG seed for fixture generation.
+const SEED: u64 = 0x5EED_C0DE;
+
+/// Fixed integration timestep.
+const DT: f32 = 0.5;
+
+/// Number of entities per block (~32 KiB payload: 1365 * (12 + 12) = 32760 bytes).
+const BLOCK_ROWS: usize = 1365;
+
+/// Warmup steps executed before timing.
+const WARMUP_STEPS: usize = 5;
+
+/// Timed sample count per configuration.
+const SAMPLE_COUNT: usize = 30;
+
+/// Small entity count fixture.
+const N_SMALL: usize = 1000;
+
+/// Large entity count fixture.
+const N_LARGE: usize = 100000;
+
+/// Position component (12 bytes).
+struct Position {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+/// Velocity component (12 bytes).
+struct Velocity {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+/// Contiguous direct Structure-of-Arrays storage.
+struct DirectSoA {
+    positions: ArrayList<Position>;
+    velocities: ArrayList<Velocity>;
+}
+
+/// Single ~32 KiB Structure-of-Arrays block.
+struct SoABlock {
+    positions: ArrayList<Position>;
+    velocities: ArrayList<Velocity>;
+}
+
+/// Chunked/blocked Structure-of-Arrays storage.
+struct BlockedSoA {
+    blocks: ArrayList<SoABlock>;
+}
+
+/// Summary timing statistics for one benchmark run.
+struct BenchResult {
+    median_ns_per_entity: f64;
+    p95_ns_per_entity: f64;
+    checksum: u64;
+}
+
+/// Returns a deterministic `f32` in `[-1.0, 1.0)` derived from `rng`.
+fn next_unit_signed(rng: &mut SplitMix64): f32 {
+    let mantissa = (rng.next_u64() >> 40) as f32;
+    let unit = mantissa / 16777216.0;
+    return unit * 2.0 - 1.0;
+}
+
+/// Builds a deterministic direct SoA fixture of `n` entities.
+fn build_direct(n: usize): DirectSoA {
+    var rng = SplitMix64.new(SEED);
+    var positions = ArrayList<Position>.with_capacity(n);
+    var velocities = ArrayList<Velocity>.with_capacity(n);
+    var i: usize = 0;
+    while (i < n) {
+        let p = Position {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        let v = Velocity {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        positions.push_within_capacity(p);
+        velocities.push_within_capacity(v);
+        i += 1;
+    }
+    return DirectSoA { positions: move positions, velocities: move velocities, };
+}
+
+/// Builds a single ~32 KiB SoA block holding `rows` entities from `rng`.
+fn build_block(rng: &mut SplitMix64, rows: usize): SoABlock {
+    var positions = ArrayList<Position>.with_capacity(rows);
+    var velocities = ArrayList<Velocity>.with_capacity(rows);
+    var i: usize = 0;
+    while (i < rows) {
+        let p = Position {
+            x: next_unit_signed(rng),
+            y: next_unit_signed(rng),
+            z: next_unit_signed(rng),
+        };
+        let v = Velocity {
+            x: next_unit_signed(rng),
+            y: next_unit_signed(rng),
+            z: next_unit_signed(rng),
+        };
+        positions.push_within_capacity(p);
+        velocities.push_within_capacity(v);
+        i += 1;
+    }
+    return SoABlock { positions: move positions, velocities: move velocities, };
+}
+
+/// Builds a deterministic blocked SoA fixture of `n` entities.
+fn build_blocked(n: usize): BlockedSoA {
+    var rng = SplitMix64.new(SEED);
+    let block_count = (n + BLOCK_ROWS - 1) / BLOCK_ROWS;
+    var blocks = ArrayList<SoABlock>.with_capacity(block_count);
+    var remaining = n;
+    while (remaining > 0) {
+        var rows = remaining;
+        if (rows > BLOCK_ROWS) {
+            rows = BLOCK_ROWS;
+        }
+        blocks.push_within_capacity(build_block(&mut rng, rows));
+        remaining -= rows;
+    }
+    return BlockedSoA { blocks: move blocks };
+}
+
+/// Integrates all positions in a direct SoA layout.
+fn step_direct(soa: &mut DirectSoA, dt: f32) {
+    let len = soa.positions.len();
+    var i: usize = 0;
+    while (i < len) {
+        let v = soa.velocities[i];
+        let p = &mut soa.positions[i];
+        p.x += v.x * dt;
+        p.y += v.y * dt;
+        p.z += v.z * dt;
+        i += 1;
+    }
+}
+
+/// Integrates all positions in a blocked SoA layout.
+fn step_blocked(soa: &mut BlockedSoA, dt: f32) {
+    let num_blocks = soa.blocks.len();
+    var b: usize = 0;
+    while (b < num_blocks) {
+        let block = &mut soa.blocks[b];
+        let len = block.positions.len();
+        var i: usize = 0;
+        while (i < len) {
+            let v = block.velocities[i];
+            let p = &mut block.positions[i];
+            p.x += v.x * dt;
+            p.y += v.y * dt;
+            p.z += v.z * dt;
+            i += 1;
+        }
+        b += 1;
+    }
+}
+
+/// Mixes one `u32` word into a running FNV-1a 64-bit hash.
+fn hash_u32(hash: u64, word: u32): u64 {
+    return (hash ^ (word as u64)) *% 0x100_0000_01B3;
+}
+
+/// Computes a bit-exact FNV-1a checksum over direct SoA positions in entity order.
+fn checksum_direct(soa: &DirectSoA): u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325;
+    let len = soa.positions.len();
+    var i: usize = 0;
+    while (i < len) {
+        let p = soa.positions[i];
+        h = hash_u32(h, p.x.to_bits());
+        h = hash_u32(h, p.y.to_bits());
+        h = hash_u32(h, p.z.to_bits());
+        i += 1;
+    }
+    return h;
+}
+
+/// Computes a bit-exact FNV-1a checksum over blocked SoA positions in entity order.
+fn checksum_blocked(soa: &BlockedSoA): u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325;
+    let num_blocks = soa.blocks.len();
+    var b: usize = 0;
+    while (b < num_blocks) {
+        let block = &soa.blocks[b];
+        let len = block.positions.len();
+        var i: usize = 0;
+        while (i < len) {
+            let p = block.positions[i];
+            h = hash_u32(h, p.x.to_bits());
+            h = hash_u32(h, p.y.to_bits());
+            h = hash_u32(h, p.z.to_bits());
+            i += 1;
+        }
+        b += 1;
+    }
+    return h;
+}
+
+/// Sorts sample durations ascending using insertion sort.
+fn sort_samples(samples: &mut u64[30]) {
+    var i: usize = 1;
+    while (i < SAMPLE_COUNT) {
+        let key = samples[i];
+        var j = i;
+        while (j > 0 && samples[j - 1] > key) {
+            samples[j] = samples[j - 1];
+            j -= 1;
+        }
+        samples[j] = key;
+        i += 1;
+    }
+}
+
+/// Summarizes sorted sample nanoseconds into median and p95 ns/entity.
+fn summarize(samples: &mut u64[30], n: usize, checksum: u64): BenchResult {
+    sort_samples(samples);
+    let median_ns = ((samples[14] + samples[15]) as f64) / 2.0;
+    let p95_ns = samples[28] as f64;
+    let denom = n as f64;
+    return BenchResult {
+        median_ns_per_entity: median_ns / denom,
+        p95_ns_per_entity: p95_ns / denom,
+        checksum: checksum,
+    };
+}
+
+/// Benchmarks direct SoA integration for `n` entities.
+fn bench_direct(n: usize): BenchResult {
+    var soa = build_direct(n);
+    let dt = hint::black_box(DT);
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        step_direct(&mut soa, dt);
+        w += 1;
+    }
+    var samples: u64[30] = [0; 30];
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        step_direct(&mut soa, dt);
+        let elapsed = start.elapsed();
+        let _observed = hint::black_box(soa.positions[0].x);
+        var nanos: u64 = 0;
+        if let ns = elapsed.as_nanos() {
+            nanos = ns;
+        }
+        samples[s] = nanos;
+        s += 1;
+    }
+    let checksum = checksum_direct(&soa);
+    return summarize(&mut samples, n, checksum);
+}
+
+/// Benchmarks 32 KiB blocked SoA integration for `n` entities.
+fn bench_blocked(n: usize): BenchResult {
+    var soa = build_blocked(n);
+    let dt = hint::black_box(DT);
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        step_blocked(&mut soa, dt);
+        w += 1;
+    }
+    var samples: u64[30] = [0; 30];
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        step_blocked(&mut soa, dt);
+        let elapsed = start.elapsed();
+        let _observed = hint::black_box(soa.blocks[0].positions[0].x);
+        var nanos: u64 = 0;
+        if let ns = elapsed.as_nanos() {
+            nanos = ns;
+        }
+        samples[s] = nanos;
+        s += 1;
+    }
+    let checksum = checksum_blocked(&soa);
+    return summarize(&mut samples, n, checksum);
+}
+
+/// Runs both baselines for `n`, verifies checksum equality, and prints timing summary.
+/// @fails Propagates standard output or error stream write failures.
+fn run_case(n: usize): bool fails io::IoError {
+    let direct = bench_direct(n);
+    let blocked = bench_blocked(n);
+    if (direct.checksum != blocked.checksum) {
+        try io::eprintln(
+            $"FAIL N={n}: checksum mismatch direct={direct.checksum:X16} blocked={blocked.checksum:X16}"
+        );
+        return ok(false);
+    }
+    try io::println(
+        $"N={n} direct  median={direct.median_ns_per_entity:F3} ns/entity p95={direct.p95_ns_per_entity:F3} ns/entity checksum={direct.checksum:X16}"
+    );
+    try io::println(
+        $"N={n} blocked median={blocked.median_ns_per_entity:F3} ns/entity p95={blocked.p95_ns_per_entity:F3} ns/entity checksum={blocked.checksum:X16}"
+    );
+    return ok(true);
+}
+
+/// Entry point executing N0 baseline comparisons for N=1,000 and N=100,000.
+/// @fails Propagates standard output or error stream write failures.
+fn main(): i32 fails io::IoError {
+    if (!try run_case(N_SMALL)) {
+        return ok(1);
+    }
+    if (!try run_case(N_LARGE)) {
+        return ok(1);
+    }
+    return ok(0);
+}
