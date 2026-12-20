@@ -1,0 +1,1121 @@
+/// Serial deterministic schedule runner with explicit barrier command playback.
+module run::schedule;
+
+import entity::Entity;
+import error::EcsError;
+import query::exec::{add_exclude_tag, exec_write_entity, prepare_write_entity,};
+import run::commands::Commands;
+import run::diagnostics::{FlushReport, ScheduleInspection};
+import run::graph::{
+    CompiledPlan,
+    ConflictDiagnostic,
+    PhaseDecl,
+    PhaseId,
+    ScheduleGraph,
+    SystemDecl,
+    SystemId,
+};
+import run::resources::ResourceId;
+import std::cell::Cell;
+import std::collection::ArrayList;
+import std::memory::core as mem;
+import std::shared::Shared;
+import std::string::{String, StringView};
+import world::World;
+
+const MAX_U32_INDEX: usize = 4294967295;
+const MAX_U32_BARRIER: u32 = 4294967295;
+
+/// Owned mutable system callback executed against exclusive `World` and `Commands` borrows.
+pub type SystemFn = own FnMut(&mut World, &mut Commands): Result<void, EcsError>;
+
+struct SystemSlot {
+    runner: SystemFn;
+}
+
+/// Execution summary returned after running a `Schedule` to completion.
+pub struct RunReport {
+    /// Per-barrier command flush reports emitted in execution order.
+    pub flush_reports: ArrayList<FlushReport>;
+    /// Total number of systems invoked before completion.
+    pub systems_executed: u64;
+    /// `true` when every flushed barrier reported zero rejected or fatal commands.
+    pub all_barriers_clean: bool;
+    /// Phase index of the failing system when populated.
+    pub failed_phase: u32?;
+    /// System identifier of the failing system when populated.
+    pub failed_system: u32?;
+}
+
+fn clone_system_id_list(src: &ArrayList<SystemId>): ArrayList<SystemId> {
+    var out = ArrayList<SystemId>.new();
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn clone_system_decl(decl: &SystemDecl, id: SystemId): SystemDecl {
+    return SystemDecl {
+        id: id,
+        name: decl.name.clone(),
+        phase: decl.phase,
+        read_components: decl.read_components.clone(),
+        write_components: decl.write_components.clone(),
+        read_resources: decl.read_resources.clone(),
+        write_resources: decl.write_resources.clone(),
+        uses_commands: decl.uses_commands,
+        is_exclusive: decl.is_exclusive,
+        after: clone_system_id_list(&decl.after),
+        before: clone_system_id_list(&decl.before),
+    };
+}
+
+fn validate_declared_resources(systems: Slice<SystemDecl>, world: &World,) fails EcsError {
+    let resources = world.resources_ref();
+    var i: usize = 0;
+    while (i < systems.len()) {
+        let decl = &systems[i];
+        var r: usize = 0;
+        while (r < decl.read_resources.len()) {
+            let rid = ResourceId { raw: decl.read_resources[r] };
+            if (!resources.contains_id(rid)) {
+                return err(EcsError.missing_resource);
+            }
+            r = r + 1;
+        }
+        var w: usize = 0;
+        while (w < decl.write_resources.len()) {
+            let rid = ResourceId { raw: decl.write_resources[w] };
+            if (!resources.contains_id(rid)) {
+                return err(EcsError.missing_resource);
+            }
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    return ok();
+}
+
+struct ExecOutcome {
+    report: RunReport?;
+    error: EcsError?;
+    failed_phase: u32?;
+    failed_system: u32?;
+}
+
+fn execute_compiled_plan(
+    plan: &CompiledPlan,
+    runners: &mut ArrayList<SystemSlot>,
+    commands: &mut Commands,
+    world: &mut World,
+): ExecOutcome {
+    var flush_reports = ArrayList<FlushReport>.new();
+    var systems_executed: u64 = 0;
+    var all_barriers_clean = true;
+    var barrier_idx: u32 = 0;
+
+    var p: usize = 0;
+    while (p < plan.phase_orders.len()) {
+        if (p > MAX_U32_INDEX) {
+            return ExecOutcome {
+                report: null,
+                error: EcsError.capacity_overflow,
+                failed_phase: null,
+                failed_system: null,
+            };
+        }
+        let phase_idx = p as u32; // bounded: checked against MAX_U32_INDEX above
+        let order = &plan.phase_orders[p];
+
+        var s: usize = 0;
+        while (s < order.len()) {
+            let sys_id = order[s];
+            let slot_idx = sys_id as usize;
+            if (slot_idx >= runners.len()) {
+                commands.clear();
+                return ExecOutcome {
+                    report: null,
+                    error: EcsError.internal_invariant,
+                    failed_phase: phase_idx,
+                    failed_system: sys_id,
+                };
+            }
+            commands.set_context(phase_idx, barrier_idx, sys_id, 0);
+            let slot = &mut runners[slot_idx];
+            let res = (slot.runner)(world, commands);
+            match res {
+                ok() => {
+                    systems_executed = systems_executed + 1;
+                }
+                err(e) => {
+                    commands.clear();
+                    return ExecOutcome {
+                        report: null,
+                        error: e,
+                        failed_phase: phase_idx,
+                        failed_system: sys_id,
+                    };
+                }
+            }
+            s = s + 1;
+        }
+
+        if (p < plan.phase_barriers.len() && plan.phase_barriers[p]) {
+            match world.flush_commands(commands) {
+                ok(flush_report) => {
+                    if (!flush_report.is_clean()) {
+                        all_barriers_clean = false;
+                    }
+                    flush_reports.push(move flush_report);
+                }
+                err(e) => {
+                    commands.clear();
+                    return ExecOutcome {
+                        report: null,
+                        error: e,
+                        failed_phase: phase_idx,
+                        failed_system: null,
+                    };
+                }
+            }
+            if (barrier_idx == MAX_U32_BARRIER) {
+                commands.clear();
+                return ExecOutcome {
+                    report: null,
+                    error: EcsError.capacity_overflow,
+                    failed_phase: phase_idx,
+                    failed_system: null,
+                };
+            }
+            barrier_idx = barrier_idx + 1;
+        }
+
+        p = p + 1;
+    }
+
+    if (!commands.is_empty()) {
+        commands.clear();
+        return ExecOutcome {
+            report: null,
+            error: EcsError.missing_barrier,
+            failed_phase: null,
+            failed_system: null,
+        };
+    }
+
+    return ExecOutcome {
+        report: RunReport {
+            flush_reports: move flush_reports,
+            systems_executed: systems_executed,
+            all_barriers_clean: all_barriers_clean,
+            failed_phase: null,
+            failed_system: null,
+        },
+        error: null,
+        failed_phase: null,
+        failed_system: null,
+    };
+}
+
+/// Deterministic serial schedule binding phases, systems, runners, and a reusable command buffer.
+pub struct Schedule {
+    bound_world_id: u64;
+    graph: ScheduleGraph;
+    compiled: CompiledPlan?;
+    runners: ArrayList<SystemSlot>;
+    commands: Commands;
+    failed_phase_slot: u32?;
+    failed_system_slot: u32?;
+    phase_decls: ArrayList<PhaseDecl>;
+    system_decls: ArrayList<SystemDecl>;
+    empty_diagnostics: ArrayList<ConflictDiagnostic>;
+}
+
+/// Creates an empty serial `Schedule` bound to `world_id`.
+pub fn Schedule.new(world_id: u64): Self {
+    return Schedule {
+        bound_world_id: world_id,
+        graph: ScheduleGraph.new(),
+        compiled: null,
+        runners: ArrayList<SystemSlot>.new(),
+        commands: Commands.new(world_id),
+        failed_phase_slot: null,
+        failed_system_slot: null,
+        phase_decls: ArrayList<PhaseDecl>.new(),
+        system_decls: ArrayList<SystemDecl>.new(),
+        empty_diagnostics: ArrayList<ConflictDiagnostic>.new(),
+    };
+}
+
+/// Returns the world identifier this schedule is bound to.
+pub fn Schedule.world_id(self: &Self): u64 {
+    return self.bound_world_id;
+}
+
+/// Appends a named phase to the schedule and invalidates any previously compiled plan.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase A phase with the same name is already registered.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow The number of phases exceeds `u32` capacity.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Schedule.add_phase(
+    self: &mut Self,
+    name: StringView,
+    barrier_after: bool,
+): PhaseId fails EcsError {
+    let id = try self.graph.add_phase(name, barrier_after);
+    self.compiled = null;
+    self.phase_decls.push(
+        PhaseDecl { id: id, name: String.from(name), has_barrier_after: barrier_after, }
+    );
+    return ok(id);
+}
+
+/// Registers a system declaration paired with its runner and invalidates any compiled plan.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access The system declares overlapping internal write/write or read/write access.
+/// @fails invalid_plan A system with the same name is already registered.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase `decl.phase` does not refer to a registered phase.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow The number of systems exceeds `u32` capacity.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Schedule.add_system(
+    self: &mut Self,
+    decl: SystemDecl,
+    runner: SystemFn,
+): SystemId fails EcsError {
+    var decl_copy = clone_system_decl(&decl, decl.id);
+    let id = try self.graph.add_system(move decl);
+    decl_copy.id = id;
+    self.compiled = null;
+    self.system_decls.push(move decl_copy);
+    self.runners.push(SystemSlot { runner: move runner, });
+    return ok(id);
+}
+
+/// Validates the dependency graph and freezes a deterministic `CompiledPlan`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase An ordering edge points backward from a later phase to an earlier phase.
+/// @fails dependency_cycle Systems within a phase contain a directed dependency cycle.
+/// @fails unknown_system A `before` or `after` dependency targets an unregistered system ID.
+/// @fails missing_barrier A phase containing command-producing systems has no barrier at or after it.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Schedule.compile(self: &mut Self) fails EcsError {
+    let plan = try self.graph.compile();
+    self.compiled = move plan;
+    return ok();
+}
+
+/// Returns static inspection metadata for the compiled schedule, compiling on demand if needed.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase An ordering edge points backward from a later phase to an earlier phase.
+/// @fails dependency_cycle Systems within a phase contain a directed dependency cycle.
+/// @fails unknown_system A `before` or `after` dependency targets an unregistered system ID.
+/// @fails missing_barrier A phase containing command-producing systems has no barrier at or after it.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Schedule.inspect(self: &Self): ScheduleInspection fails EcsError {
+    if let plan = &self.compiled {
+        return ok(
+            plan.inspect(self.phase_decls.as_slice(), self.system_decls.as_slice())
+        );
+    }
+    let temp_plan = try self.graph.compile();
+    return ok(
+        temp_plan.inspect(self.phase_decls.as_slice(), self.system_decls.as_slice())
+    );
+}
+
+/// Returns tie-break conflict diagnostics from the compiled plan, or an empty slice if uncompiled.
+pub fn Schedule.tie_break_diagnostics(self: &Self): Slice<ConflictDiagnostic> {
+    if let plan = &self.compiled {
+        return plan.tie_break_diagnostics.as_slice();
+    }
+    return self.empty_diagnostics.as_slice();
+}
+
+/// Returns the ordered list of intra-phase system IDs forming a dependency cycle, or an empty list.
+pub fn Schedule.find_cycle_path(self: &Self): ArrayList<u32> {
+    return self.graph.find_cycle_path();
+}
+
+/// Returns the phase index of the most recent system failure, or `null` if the last run succeeded.
+pub fn Schedule.last_failed_phase(self: &Self): u32? {
+    return self.failed_phase_slot;
+}
+
+/// Returns the system ID of the most recent system failure, or `null` if the last run succeeded.
+pub fn Schedule.last_failed_system(self: &Self): u32? {
+    return self.failed_system_slot;
+}
+
+/// Executes all phases and systems in deterministic compiled order, flushing commands at barriers.
+/// @fails invalid_entity Propagated if a system runner returns `EcsError.invalid_entity`.
+/// @fails wrong_world `world` does not match this schedule's `world_id`, or a runner returned `wrong_world`.
+/// @fails component_absent Propagated if a system runner returns `EcsError.component_absent`.
+/// @fails component_duplicate Propagated if a system runner returns `EcsError.component_duplicate`.
+/// @fails unsupported_storage Propagated if a system runner returns `EcsError.unsupported_storage`.
+/// @fails conflicting_access Propagated if a system runner returns `EcsError.conflicting_access`.
+/// @fails invalid_plan Propagated if a system runner returns `EcsError.invalid_plan`.
+/// @fails missing_resource A declared read or write resource is absent from `world`, or a runner returned `missing_resource`.
+/// @fails duplicate_resource Propagated if a system runner returns `EcsError.duplicate_resource`.
+/// @fails stale_command Propagated if a system runner returns `EcsError.stale_command`.
+/// @fails invalid_phase On-demand compilation rejected a backward cross-phase edge, or a runner returned `invalid_phase`.
+/// @fails dependency_cycle On-demand compilation detected an intra-phase cycle, or a runner returned `dependency_cycle`.
+/// @fails unknown_system On-demand compilation found an unknown dependency, or a runner returned `unknown_system`.
+/// @fails missing_barrier On-demand compilation found commands without a barrier, or a runner returned `missing_barrier`.
+/// @fails capacity_overflow Phase/barrier index overflowed `u32`, or a runner returned `capacity_overflow`.
+/// @fails out_of_memory Propagated if a system runner returns `EcsError.out_of_memory`.
+/// @fails internal_invariant Runner table drifted from compiled plan, or a runner returned `internal_invariant`.
+pub fn Schedule.run(self: &mut Self, world: &mut World): RunReport fails EcsError {
+    if (world.world_id() != self.bound_world_id) {
+        return err(EcsError.wrong_world);
+    }
+    self.failed_phase_slot = null;
+    self.failed_system_slot = null;
+
+    if (self.compiled == null) {
+        try self.compile();
+    }
+
+    if (self.runners.len() != self.system_decls.len()) {
+        return err(EcsError.internal_invariant);
+    }
+
+    try validate_declared_resources(self.system_decls.as_slice(), world);
+
+    var plan_slot: CompiledPlan? = null;
+    mem::swap(&mut self.compiled, &mut plan_slot);
+    if let plan = move plan_slot {
+        let outcome = execute_compiled_plan(
+            &plan,
+            &mut self.runners,
+            &mut self.commands,
+            world
+        );
+        self.compiled = move plan;
+        if let err_val = outcome.error {
+            self.failed_phase_slot = outcome.failed_phase;
+            self.failed_system_slot = outcome.failed_system;
+            return err(err_val);
+        }
+        if let report = move outcome.report {
+            return ok(report);
+        }
+        return err(EcsError.internal_invariant);
+    }
+    return err(EcsError.internal_invariant);
+}
+
+/// Executes the schedule and fails with `EcsError.stale_command` if any barrier rejected commands.
+/// @fails invalid_entity Propagated from `Schedule.run`.
+/// @fails wrong_world Propagated from `Schedule.run`.
+/// @fails component_absent Propagated from `Schedule.run`.
+/// @fails component_duplicate Propagated from `Schedule.run`.
+/// @fails unsupported_storage Propagated from `Schedule.run`.
+/// @fails conflicting_access Propagated from `Schedule.run`.
+/// @fails invalid_plan Propagated from `Schedule.run`.
+/// @fails missing_resource Propagated from `Schedule.run`.
+/// @fails duplicate_resource Propagated from `Schedule.run`.
+/// @fails stale_command At least one barrier flush reported rejected or fatal commands, or propagated from `Schedule.run`.
+/// @fails invalid_phase Propagated from `Schedule.run`.
+/// @fails dependency_cycle Propagated from `Schedule.run`.
+/// @fails unknown_system Propagated from `Schedule.run`.
+/// @fails missing_barrier Propagated from `Schedule.run`.
+/// @fails capacity_overflow Propagated from `Schedule.run`.
+/// @fails out_of_memory Propagated from `Schedule.run`.
+/// @fails internal_invariant Propagated from `Schedule.run`.
+pub fn Schedule.run_strict(self: &mut Self, world: &mut World): RunReport fails EcsError {
+    let report = try self.run(world);
+    if (!report.all_barriers_clean) {
+        return err(EcsError.stale_command);
+    }
+    return ok(report);
+}
+
+struct Health {
+    hp: i32;
+}
+
+struct Position {
+    x: i32;
+}
+
+struct Dead {}
+
+struct DummyRes {
+    tick: u32;
+}
+
+fn zero_health(h: &mut Health): i32 {
+    h.hp = 0;
+    return h.hp;
+}
+
+type MoveEntityFn = fn(Entity, &mut Position, &mut u32);
+
+fn move_entity_step(_e: Entity, pos: &mut Position, cnt: &mut u32) {
+    pos.x = pos.x + 5;
+    *cnt = *cnt + 1;
+}
+
+fn make_decl(name: StringView, phase: PhaseId): SystemDecl {
+    return SystemDecl {
+        id: SystemId { raw: 0 },
+        name: String.from(name),
+        phase: phase,
+        read_components: ArrayList<u32>.new(),
+        write_components: ArrayList<u32>.new(),
+        read_resources: ArrayList<u32>.new(),
+        write_resources: ArrayList<u32>.new(),
+        uses_commands: false,
+        is_exclusive: false,
+        after: ArrayList<SystemId>.new(),
+        before: ArrayList<SystemId>.new(),
+    };
+}
+
+fn expect_phase(res: Result<PhaseId, EcsError>): PhaseId {
+    match res {
+        ok(id) => {
+            return id;
+        }
+        err(_) => {
+            assert(false, "expected add_phase to succeed");
+            return PhaseId { raw: 0 };
+        }
+    }
+}
+
+fn expect_sys(res: Result<SystemId, EcsError>): SystemId {
+    match res {
+        ok(id) => {
+            return id;
+        }
+        err(_) => {
+            assert(false, "expected add_system to succeed");
+            return SystemId { raw: 0 };
+        }
+    }
+}
+
+fn expect_void(res: Result<void, EcsError>) {
+    match res {
+        ok() => {}
+        err(_) => {
+            assert(false, "expected ok(void)");
+        }
+    }
+}
+
+fn expect_run(res: Result<RunReport, EcsError>): RunReport {
+    match move res {
+        ok(r) => {
+            return r;
+        }
+        err(_) => {
+            assert(false, "expected Schedule.run to succeed");
+            return RunReport {
+                flush_reports: ArrayList<FlushReport>.new(),
+                systems_executed: 0,
+                all_barriers_clean: false,
+                failed_phase: null,
+                failed_system: null,
+            };
+        }
+    }
+}
+
+test "visibility pipeline applies barrier between phase 1 and phase 2" {
+    var world = World.create();
+    let e_dead = match world.create_pair(Health { hp: 10 }, Position { x: 0 }) {
+        ok(e) => e,
+        err(_) => {
+            assert(false, "create e_dead failed");
+            return;
+        },
+    };
+    let e_live = match world.create_pair(Health { hp: 50 }, Position { x: 0 }) {
+        ok(e) => e,
+        err(_) => {
+            assert(false, "create e_live failed");
+            return;
+        },
+    };
+    expect_void(
+        match world.register_tag<Dead>() {
+            ok(_) => ok(),
+            err(e) => err(e),
+        }
+    );
+
+    let obs_saw_zero_hp = Shared<Cell<bool>>.new(Cell.new(false));
+    let obs_saw_dead_tag = Shared<Cell<bool>>.new(Cell.new(false));
+    let moved_count = Shared<Cell<u32>>.new(Cell.new(0));
+    let cleanup_count = Shared<Cell<u32>>.new(Cell.new(0));
+
+    var sched = Schedule.new(world.world_id());
+    assert(sched.world_id() == world.world_id());
+
+    let p1 = expect_phase(sched.add_phase("combat", true));
+    let p2 = expect_phase(sched.add_phase("post_combat", true));
+
+    // Phase 1: damage sets hp=0 on e_dead and queues Dead tag.
+    var d_damage = make_decl("damage", p1);
+    d_damage.uses_commands = true;
+    let s_damage = expect_sys(
+        sched.add_system(
+            move d_damage,
+            new fn [move e_dead](w: &mut World, cmds: &mut Commands): Result<void, EcsError> {
+                let _hp = try w.edit(e_dead, zero_health);
+                try cmds.add_tag<Dead>(e_dead);
+                return ok();
+            },
+        )
+    );
+
+    // Phase 1: observer runs after damage, sees hp=0 immediately, Dead tag still absent.
+    var d_observer = make_decl("observer", p1);
+    d_observer.after.push(s_damage);
+    let obs_hp_cap = obs_saw_zero_hp.clone();
+    let obs_dead_cap = obs_saw_dead_tag.clone();
+    let _s_observer = expect_sys(
+        sched.add_system(
+            move d_observer,
+            new fn [move e_dead, move obs_hp_cap, move obs_dead_cap](
+                w: &mut World,
+                _cmds: &mut Commands,
+            ): Result<void, EcsError> {
+                let hp = try w.read(
+                    e_dead,
+                    fn(h: &Health): i32 {
+                        return h.hp;
+                    }
+                );
+                obs_hp_cap.get().set(hp == 0);
+                obs_dead_cap.get().set(w.has<Dead>(e_dead));
+                return ok();
+            },
+        )
+    );
+
+    // Phase 2: movement excludes Dead entities via query::exec.
+    var d_move = make_decl("movement", p2);
+    let move_cap = moved_count.clone();
+    let s_move = expect_sys(
+        sched.add_system(
+            move d_move,
+            new fn [move move_cap](
+                w: &mut World,
+                _cmds: &mut Commands
+            ): Result<void, EcsError> {
+                let wid = w.world_id();
+                let wgen = w.generation();
+                var plan = try prepare_write_entity<Position>(wid, wgen, w.registry_mut());
+                try add_exclude_tag<Dead>(&mut plan, w.registry_mut());
+                var counters = w.counters();
+                var local_moved: u32 = 0;
+                try exec_write_entity<
+                    Position,
+                    u32,
+                    MoveEntityFn
+                >(
+                    wid,
+                    wgen,
+                    w.registry_ref(),
+                    w.catalog_mut(),
+                    &mut plan,
+                    &mut local_moved,
+                    move_entity_step,
+                    &mut counters,
+                );
+                move_cap.get().set(local_moved);
+                return ok();
+            },
+        )
+    );
+
+    // Phase 2: cleanup queues destroy for entities carrying Dead tag.
+    var d_cleanup = make_decl("cleanup", p2);
+    d_cleanup.uses_commands = true;
+    d_cleanup.after.push(s_move);
+    let clean_cap = cleanup_count.clone();
+    let _s_cleanup = expect_sys(
+        sched.add_system(
+            move d_cleanup,
+            new fn [move e_dead, move e_live, move clean_cap](
+                w: &mut World,
+                cmds: &mut Commands,
+            ): Result<void, EcsError> {
+                var dead_list = ArrayList<Entity>.new();
+                if (w.has<Dead>(e_dead)) {
+                    dead_list.push(e_dead);
+                }
+                if (w.has<Dead>(e_live)) {
+                    dead_list.push(e_live);
+                }
+                var destroyed: u32 = 0;
+                var i: usize = 0;
+                while (i < dead_list.len()) {
+                    try cmds.destroy(dead_list[i]);
+                    destroyed = destroyed + 1;
+                    i = i + 1;
+                }
+                clean_cap.get().set(destroyed);
+                return ok();
+            },
+        )
+    );
+
+    let report = expect_run(sched.run_strict(&mut world));
+    assert(report.systems_executed == 4);
+    assert(report.all_barriers_clean);
+    assert(report.flush_reports.len() == 2);
+    assert(report.flush_reports[0].applied == 1);
+    assert(report.flush_reports[1].applied == 1);
+    assert(obs_saw_zero_hp.get().get());
+    assert(!obs_saw_dead_tag.get().get());
+    assert(moved_count.get().get() == 1);
+    assert(cleanup_count.get().get() == 1);
+    assert(!world.alive(e_dead));
+    assert(world.alive(e_live));
+    match world.read(
+        e_live,
+        fn(p: &Position): i32 {
+            return p.x;
+        }
+    ) {
+        ok(x) => {
+            assert(x == 5);
+        }
+        err(_) => {
+            assert(false);
+        }
+    }
+}
+
+test "system error discards pending commands while preserving earlier barrier" {
+    var world = World.create();
+    let e = match world.create_one(Health { hp: 20 }) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var sched = Schedule.new(world.world_id());
+    let p1 = expect_phase(sched.add_phase("phase1", true));
+    let p2 = expect_phase(sched.add_phase("phase2", true));
+
+    var d0 = make_decl("tag_dead", p1);
+    d0.uses_commands = true;
+    let _s0 = expect_sys(
+        sched.add_system(
+            move d0,
+            new fn [move e](_w: &mut World, cmds: &mut Commands): Result<void, EcsError> {
+                try cmds.add_tag<Dead>(e);
+                return ok();
+            },
+        )
+    );
+
+    var d1 = make_decl("fail_after_queue", p2);
+    d1.uses_commands = true;
+    let s1 = expect_sys(
+        sched.add_system(
+            move d1,
+            new fn [move e](_w: &mut World, cmds: &mut Commands): Result<void, EcsError> {
+                try cmds.destroy(e);
+                return err(EcsError.invalid_plan);
+            },
+        )
+    );
+
+    var d2 = make_decl("never_runs", p2);
+    d2.after.push(s1);
+    let ran_after_err = Shared<Cell<bool>>.new(Cell.new(false));
+    let ran_cap = ran_after_err.clone();
+    let _s2 = expect_sys(
+        sched.add_system(
+            move d2,
+            new fn [move ran_cap](
+                _w: &mut World,
+                _cmds: &mut Commands
+            ): Result<void, EcsError> {
+                ran_cap.get().set(true);
+                return ok();
+            },
+        )
+    );
+
+    match sched.run(&mut world) {
+        ok(_) => {
+            assert(false, "expected system error to abort run");
+        }
+        err(err_val) => {
+            assert(err_val == EcsError.invalid_plan);
+        }
+    }
+
+    assert(!ran_after_err.get().get());
+    assert(world.has<Dead>(e));
+    assert(world.alive(e));
+    assert(sched.commands.is_empty());
+    if let fp = sched.last_failed_phase() {
+        assert(fp == 1);
+    } else {
+        assert(false, "expected last_failed_phase to be set");
+    }
+    if let fs = sched.last_failed_system() {
+        assert(fs == s1.raw);
+    } else {
+        assert(false, "expected last_failed_system to be set");
+    }
+}
+
+test "missing resource rejected before any system executes" {
+    var world = World.create();
+    let missing_id = match world.resources_mut().register_id<DummyRes>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let ran = Shared<Cell<bool>>.new(Cell.new(false));
+    let ran_cap = ran.clone();
+
+    var sched = Schedule.new(world.world_id());
+    let p0 = expect_phase(sched.add_phase("tick", true));
+    var d0 = make_decl("needs_res", p0);
+    d0.read_resources.push(missing_id.raw);
+    let _s0 = expect_sys(
+        sched.add_system(
+            move d0,
+            new fn [move ran_cap](
+                _w: &mut World,
+                _cmds: &mut Commands
+            ): Result<void, EcsError> {
+                ran_cap.get().set(true);
+                return ok();
+            },
+        )
+    );
+
+    match sched.run(&mut world) {
+        ok(_) => {
+            assert(false, "expected missing_resource error");
+        }
+        err(e) => {
+            assert(e == EcsError.missing_resource);
+        }
+    }
+    assert(!ran.get().get());
+
+    // Inserting the resource allows the schedule to execute cleanly.
+    let _ins = match world.insert_resource(DummyRes { tick: 7 }) {
+        ok(id) => id,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let report = expect_run(sched.run(&mut world));
+    assert(report.systems_executed == 1);
+    assert(ran.get().get());
+}
+
+test "wrong_world rejected before running systems" {
+    var w1 = World.create();
+    var w2 = World.create();
+    var sched = Schedule.new(w1.world_id());
+    let p0 = expect_phase(sched.add_phase("main", true));
+    let ran = Shared<Cell<bool>>.new(Cell.new(false));
+    let ran_cap = ran.clone();
+    let _s0 = expect_sys(
+        sched.add_system(
+            make_decl("noop", p0),
+            new fn [move ran_cap](
+                _w: &mut World,
+                _cmds: &mut Commands
+            ): Result<void, EcsError> {
+                ran_cap.get().set(true);
+                return ok();
+            },
+        )
+    );
+    match sched.run(&mut w2) {
+        ok(_) => {
+            assert(false, "expected wrong_world");
+        }
+        err(e) => {
+            assert(e == EcsError.wrong_world);
+        }
+    }
+    assert(!ran.get().get());
+}
+
+test "run_strict fails on rejected command while run reports unclean barrier" {
+    var world = World.create();
+    let e = match world.create_empty() {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    expect_void(world.destroy(e));
+
+    var sched = Schedule.new(world.world_id());
+    let p0 = expect_phase(sched.add_phase("stale_cmd", true));
+    var d0 = make_decl("destroy_stale", p0);
+    d0.uses_commands = true;
+    let _s0 = expect_sys(
+        sched.add_system(
+            move d0,
+            new fn [move e](_w: &mut World, cmds: &mut Commands): Result<void, EcsError> {
+                try cmds.destroy(e);
+                return ok();
+            },
+        )
+    );
+
+    let report = expect_run(sched.run(&mut world));
+    assert(!report.all_barriers_clean);
+    assert(report.flush_reports.len() == 1);
+    assert(report.flush_reports[0].rejected == 1);
+
+    match sched.run_strict(&mut world) {
+        ok(_) => {
+            assert(false, "expected run_strict to fail with stale_command");
+        }
+        err(err_val) => {
+            assert(err_val == EcsError.stale_command);
+        }
+    }
+}
+
+test "cycle detection, backward edge, missing barrier, and inspect" {
+    // 1. Cycle detection + find_cycle_path.
+    var w = World.create();
+    var cyc = Schedule.new(w.world_id());
+    let cp0 = expect_phase(cyc.add_phase("loop", true));
+    var cd0 = make_decl("a", cp0);
+    cd0.after.push(SystemId { raw: 1 });
+    let _cs0 = expect_sys(
+        cyc.add_system(
+            move cd0,
+            fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        )
+    );
+    var cd1 = make_decl("b", cp0);
+    cd1.after.push(SystemId { raw: 0 });
+    let _cs1 = expect_sys(
+        cyc.add_system(
+            move cd1,
+            fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        )
+    );
+    match cyc.compile() {
+        ok() => {
+            assert(false, "expected dependency_cycle");
+        }
+        err(e) => {
+            assert(e == EcsError.dependency_cycle);
+        }
+    }
+    let path = cyc.find_cycle_path();
+    assert(path.len() == 3);
+    assert(path[0] == 0);
+    assert(path[1] == 1);
+    assert(path[2] == 0);
+
+    // 2. Backward cross-phase edge.
+    var back = Schedule.new(w.world_id());
+    let bp0 = expect_phase(back.add_phase("early", true));
+    let bp1 = expect_phase(back.add_phase("late", true));
+    var bd0 = make_decl("early_sys", bp0);
+    bd0.after.push(SystemId { raw: 1 });
+    let _bs0 = expect_sys(
+        back.add_system(
+            move bd0,
+            fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        )
+    );
+    let _bs1 = expect_sys(
+        back.add_system(
+            make_decl("late_sys", bp1),
+            fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        )
+    );
+    match back.compile() {
+        ok() => {
+            assert(false, "expected invalid_phase for backward edge");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_phase);
+        }
+    }
+
+    // 3. Missing barrier rejection.
+    var nobar = Schedule.new(w.world_id());
+    let np0 = expect_phase(nobar.add_phase("spawn", false));
+    var nd0 = make_decl("spawner", np0);
+    nd0.uses_commands = true;
+    let _ns0 = expect_sys(
+        nobar.add_system(
+            move nd0,
+            fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        )
+    );
+    match nobar.compile() {
+        ok() => {
+            assert(false, "expected missing_barrier");
+        }
+        err(e) => {
+            assert(e == EcsError.missing_barrier);
+        }
+    }
+
+    // 4. Inspection + tie_break_diagnostics + plan invalidation on mutation.
+    var insp_sched = Schedule.new(w.world_id());
+    let ip0 = expect_phase(insp_sched.add_phase("sim", false));
+    let ip1 = expect_phase(insp_sched.add_phase("flush", true));
+    assert(insp_sched.tie_break_diagnostics().len() == 0);
+    var id0 = make_decl("writer_a", ip0);
+    id0.write_components.push(3);
+    let _is0 = expect_sys(
+        insp_sched.add_system(
+            move id0,
+            fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        )
+    );
+    var id1 = make_decl("writer_b", ip0);
+    id1.write_components.push(3);
+    let _is1 = expect_sys(
+        insp_sched.add_system(
+            move id1,
+            fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        )
+    );
+    let inspection = match insp_sched.inspect() {
+        ok(v) => move v,
+        err(_) => {
+            assert(false, "on-demand inspect failed");
+            return;
+        },
+    };
+    assert(inspection.phases.len() == 2);
+    assert(inspection.phases[0].name.view() == "sim");
+    assert(!inspection.phases[0].has_barrier_after);
+    assert(inspection.phases[0].system_order.len() == 2);
+    assert(inspection.phases[0].system_order[0] == 0);
+    assert(inspection.phases[0].system_order[1] == 1);
+    assert(inspection.phases[0].tie_break_warnings == 1);
+    assert(inspection.phases[1].name.view() == "flush");
+    assert(inspection.phases[1].has_barrier_after);
+    assert(inspection.systems.len() == 2);
+    assert(inspection.systems[0].name.view() == "writer_a");
+    assert(inspection.systems[1].phase_index == 0);
+
+    expect_void(insp_sched.compile());
+    assert(insp_sched.tie_break_diagnostics().len() == 1);
+
+    // Mutating schedule invalidates compiled plan.
+    let _ip2 = expect_phase(insp_sched.add_phase("after", true));
+    assert(insp_sched.tie_break_diagnostics().len() == 0);
+    assert(ip1.raw == 1);
+}
+
+test "unflushed trailing commands clear buffer and fail with missing_barrier" {
+    var world = World.create();
+    let e = match world.create_empty() {
+        ok(v) => v,
+        err(_) => {
+            assert(false, "create_empty failed");
+            return;
+        },
+    };
+    var sched = Schedule.new(world.world_id());
+    let p0 = expect_phase(sched.add_phase("no_barrier", false));
+    // Undeclared command writer in a phase without a trailing barrier.
+    let _s0 = expect_sys(
+        sched.add_system(
+            make_decl("sneaky_cmd", p0),
+            new fn [move e](_w: &mut World, cmds: &mut Commands): Result<void, EcsError> {
+                try cmds.destroy(e);
+                return ok();
+            },
+        )
+    );
+    match sched.run(&mut world) {
+        ok(_) => {
+            assert(false, "expected missing_barrier for unflushed trailing commands");
+        }
+        err(err_val) => {
+            assert(err_val == EcsError.missing_barrier);
+        }
+    }
+    assert(sched.commands.is_empty());
+    assert(world.alive(e));
+}

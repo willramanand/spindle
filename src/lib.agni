@@ -54,6 +54,7 @@ pub import run::graph::{
     SystemId,
 };
 pub import run::resources::{ResourceId, ResourceStore};
+pub import run::schedule::{RunReport, Schedule, SystemFn};
 pub import storage::archetype::{Archetype, ArchetypeCatalog, MAX_RECYCLED_BLOCKS};
 pub import storage::block::{Block, DEFAULT_BLOCK_TARGET_BYTES, compute_block_capacity};
 pub import storage::bundle::{BundleEntry, EntityBundle};

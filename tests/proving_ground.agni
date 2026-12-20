@@ -1,0 +1,1383 @@
+/// Standalone consumer proving ground covering synthetic scenarios §11.1–§11.3.
+module proving_ground;
+
+import spindle::{CommandRejectKind, Commands, EcsError, Entity, PreparedQuery, World,};
+import std::cell::Cell;
+import std::collection::ArrayList;
+import std::io::eprintln;
+import std::memory::core as mem;
+import std::string::StringView;
+
+// ---------------------------------------------------------------------------
+// Consumer-defined components and tags (zero changes to Spindle internals)
+// ---------------------------------------------------------------------------
+
+struct Position {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+struct Velocity {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+struct Step {
+    dt: f32;
+}
+
+struct Frozen {}
+
+struct Dead {}
+
+struct RemainingTicks {
+    ticks: u32;
+}
+
+struct ItemKind {
+    kind: u32;
+}
+
+struct LogicalId {
+    id: u64;
+}
+
+struct Health {
+    hp: i32;
+}
+
+struct OraclePos {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+struct RemovalRec {
+    entity: Entity;
+    logical_id: u64;
+    tick: u32;
+}
+
+struct PickupAttempt {
+    input_seq: u64;
+    participant_id: u32;
+    target: Entity;
+}
+
+struct SnapRow {
+    logical_id: u64;
+    x: f32;
+    y: f32;
+    z: f32;
+    hp: i32;
+    alive: bool;
+}
+
+struct ObserverDelta {
+    spawned: ArrayList<u64>;
+    updated: ArrayList<u64>;
+    removed: ArrayList<u64>;
+}
+
+struct Observer {
+    last_seen: ArrayList<SnapRow>;
+}
+
+struct DamageDecision {
+    entity: Entity;
+    logical_id: u64;
+    new_hp: i32;
+    died: bool;
+}
+
+// ---------------------------------------------------------------------------
+// Consumer movement kernels (ordinary row function and batch slice function)
+// ---------------------------------------------------------------------------
+
+fn integrate(p: &mut Position, v: &Velocity, s: &Step) {
+    p.x += v.x * s.dt;
+    p.y += v.y * s.dt;
+    p.z += v.z * s.dt;
+}
+
+fn integrate_batch(ps: SliceMut<Position>, vs: Slice<Velocity>, s: &Step) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        ps[i].x += vs[i].x * s.dt;
+        ps[i].y += vs[i].y * s.dt;
+        ps[i].z += vs[i].z * s.dt;
+        i += 1;
+    }
+}
+
+type IntegrateRowFn = fn(&mut Position, &Velocity, &Step);
+type IntegrateBatchFn = fn(SliceMut<Position>, Slice<Velocity>, &Step);
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn fail(msg: StringView): bool {
+    match eprintln(msg) {
+        ok() => {}
+        err(_) => {
+            // Best-effort stderr diagnostic; caller returns non-zero exit code regardless.
+        }
+    }
+    return false;
+}
+
+fn next_seed(state: &mut u64): u64 {
+    var x = *state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    *state = x;
+    return x;
+}
+
+fn read_pos_x(w: &World, e: Entity): f32? {
+    match w.read(
+        e,
+        fn(p: &Position): f32 {
+            return p.x;
+        },
+    ) {
+        ok(x) => {
+            return x;
+        }
+        err(_) => {
+            return null;
+        }
+    }
+}
+
+fn read_pos(w: &World, e: Entity): Position? {
+    match w.read(
+        e,
+        fn(p: &Position): Position {
+            return *p;
+        },
+    ) {
+        ok(p) => {
+            return p;
+        }
+        err(_) => {
+            return null;
+        }
+    }
+}
+
+fn read_logical_id(w: &World, e: Entity): u64? {
+    match w.read(
+        e,
+        fn(lid: &LogicalId): u64 {
+            return lid.id;
+        },
+    ) {
+        ok(id) => {
+            return id;
+        }
+        err(_) => {
+            return null;
+        }
+    }
+}
+
+fn read_health(w: &World, e: Entity): i32? {
+    match w.read(
+        e,
+        fn(h: &Health): i32 {
+            return h.hp;
+        },
+    ) {
+        ok(hp) => {
+            return hp;
+        }
+        err(_) => {
+            return null;
+        }
+    }
+}
+
+fn check_pos_x(w: &World, e: Entity, expected: f32, label: StringView): bool {
+    if let x = read_pos_x(w, e) {
+        if (x != expected) {
+            return fail(label);
+        }
+        return true;
+    }
+    return fail(label);
+}
+
+fn sort_snap_rows(rows: &mut ArrayList<SnapRow>) {
+    let n = rows.len();
+    var i: usize = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0 && rows[j - 1].logical_id > rows[j].logical_id) {
+            if let pair = rows.checked_get_two_mut(j - 1, j) {
+                mem::swap(pair.first, pair.second);
+            }
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+fn sort_u64(vals: &mut ArrayList<u64>) {
+    let n = vals.len();
+    var i: usize = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0 && vals[j - 1] > vals[j]) {
+            if let pair = vals.checked_get_two_mut(j - 1, j) {
+                mem::swap(pair.first, pair.second);
+            }
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+fn contains_u64(vals: &ArrayList<u64>, target: u64): bool {
+    var i: usize = 0;
+    while (i < vals.len()) {
+        if (vals[i] == target) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn snap_rows_equal(a: &SnapRow, b: &SnapRow): bool {
+    return a.logical_id == b.logical_id && a.x == b.x && a.y == b.y && a.z == b.z && a.hp == b.hp &&
+        a.alive == b.alive;
+}
+
+fn snap_lists_equal(a: &ArrayList<SnapRow>, b: &ArrayList<SnapRow>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (!snap_rows_equal(&a[i], &b[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn find_snap_row(rows: &ArrayList<SnapRow>, logical_id: u64): SnapRow? {
+    var i: usize = 0;
+    while (i < rows.len()) {
+        if (rows[i].logical_id == logical_id) {
+            return rows[i];
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn clone_snap_list(src: &ArrayList<SnapRow>): ArrayList<SnapRow> {
+    var out = ArrayList<SnapRow>.new();
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn Observer.new(): Observer {
+    return Observer { last_seen: ArrayList<SnapRow>.new() };
+}
+
+fn Observer.poll(self: &mut Self, current_sorted: &ArrayList<SnapRow>): ObserverDelta {
+    var spawned = ArrayList<u64>.new();
+    var updated = ArrayList<u64>.new();
+    var removed = ArrayList<u64>.new();
+
+    var i: usize = 0;
+    while (i < self.last_seen.len()) {
+        let prev = self.last_seen[i];
+        if let _cur = find_snap_row(current_sorted, prev.logical_id) {} else {
+            removed.push(prev.logical_id);
+        }
+        i += 1;
+    }
+
+    var j: usize = 0;
+    while (j < current_sorted.len()) {
+        let cur = current_sorted[j];
+        if let prev = find_snap_row(&self.last_seen, cur.logical_id) {
+            if (!snap_rows_equal(&prev, &cur)) {
+                updated.push(cur.logical_id);
+            }
+        } else {
+            spawned.push(cur.logical_id);
+        }
+        j += 1;
+    }
+
+    sort_u64(&mut spawned);
+    sort_u64(&mut updated);
+    sort_u64(&mut removed);
+    self.last_seen = clone_snap_list(current_sorted);
+    return ObserverDelta {
+        spawned: move spawned,
+        updated: move updated,
+        removed: move removed
+    };
+}
+
+fn run_move_query(
+    w: &mut World,
+    plan: &mut PreparedQuery,
+    step: &Step,
+    use_batch: bool,
+): Result<void, EcsError> {
+    if (use_batch) {
+        return w.batches_pair<
+            Position,
+            Velocity,
+            Step,
+            IntegrateBatchFn
+        >(plan, step, integrate_batch,);
+    }
+    return w.each_pair<Position, Velocity, Step, IntegrateRowFn>(plan, step, integrate);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1 (§11.1): Movement, freeze and thaw
+// ---------------------------------------------------------------------------
+
+enum S1Mode {
+    row_default,
+    batch_default,
+    batch_cap_one,
+}
+
+fn run_scenario_1_pass(mode: S1Mode): bool {
+    var use_batch = false;
+    var force_cap_one = false;
+    match (mode) {
+        .row_default => {}
+        .batch_default => {
+            use_batch = true;
+        }
+        .batch_cap_one => {
+            use_batch = true;
+            force_cap_one = true;
+        }
+    }
+    var world = if (force_cap_one) {
+        World.with_forced_block_capacity(1)
+    } else {
+        World.create()
+    };
+    // Prepare empty-world query plan excluding Frozen.
+    var plan = match world.prepare_write_read<Position, Velocity>() {
+        ok(p) => move p,
+        err(_) => {
+            return fail("S1: prepare_write_read failed");
+        }
+    };
+    match world.plan_exclude_tag<Frozen>(&mut plan) {
+        ok() => {}
+        err(_) => {
+            return fail("S1: plan_exclude_tag<Frozen> failed");
+        }
+    }
+
+    // Create A(0, vx=2), B(10, vx=-4), C(7, no vel).
+    let a = match world.create_pair(
+        Position { x: 0.0, y: 0.0, z: 0.0 },
+        Velocity { x: 2.0, y: 0.0, z: 0.0 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S1: create A failed");
+        }
+    };
+    let b = match world.create_pair(
+        Position { x: 10.0, y: 0.0, z: 0.0 },
+        Velocity { x: -4.0, y: 0.0, z: 0.0 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S1: create B failed");
+        }
+    };
+    let c = match world.create_one(Position { x: 7.0, y: 0.0, z: 0.0 }) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S1: create C failed");
+        }
+    };
+
+    // Reference oracle state.
+    var oa = OraclePos { x: 0.0, y: 0.0, z: 0.0 };
+    var ob = OraclePos { x: 10.0, y: 0.0, z: 0.0 };
+    let oc = OraclePos { x: 7.0, y: 0.0, z: 0.0 };
+    var ob_frozen = false;
+    let step = Step { dt: 0.5 };
+    var cmds = world.new_commands();
+
+    // Tick 1: move A and B, enqueue add_tag<Frozen>(B), observe BEFORE flush.
+    world.reset_counters();
+    match run_move_query(&mut world, &mut plan, &step, use_batch) {
+        ok() => {}
+        err(_) => {
+            return fail("S1: tick 1 movement query failed");
+        }
+    }
+    oa.x += 2.0 * step.dt;
+    if (!ob_frozen) {
+        ob.x += -4.0 * step.dt;
+    }
+    if (world.counters().visited_rows != 2) {
+        return fail("S1: tick 1 expected 2 matched rows");
+    }
+    if (force_cap_one && world.counters().visited_blocks != 2) {
+        return fail("S1: tick 1 forced cap=1 expected 2 visited blocks");
+    }
+    match cmds.add_tag<Frozen>(b) {
+        ok() => {}
+        err(_) => {
+            return fail("S1: enqueue add_tag<Frozen>(B) failed");
+        }
+    }
+    // Pre-flush checks: A.x==1, B.x==8, C.x==7, B still unfrozen.
+    if (world.has<Frozen>(b)) {
+        return fail("S1: B must not have Frozen before flush");
+    }
+    if (!check_pos_x(&world, a, oa.x, "S1: tick 1 pre-flush A.x mismatch")) {
+        return false;
+    }
+    if (!check_pos_x(&world, b, ob.x, "S1: tick 1 pre-flush B.x mismatch")) {
+        return false;
+    }
+    if (!check_pos_x(&world, c, oc.x, "S1: tick 1 pre-flush C.x mismatch")) {
+        return false;
+    }
+    if (oa.x != 1.0 || ob.x != 8.0 || oc.x != 7.0) {
+        return fail("S1: tick 1 oracle mismatch");
+    }
+
+    // Flush deferred freeze command.
+    let rep1 = match world.flush_commands(&mut cmds) {
+        ok(r) => move r,
+        err(_) => {
+            return fail("S1: tick 1 flush failed");
+        }
+    };
+    if (!rep1.is_clean() || rep1.applied != 1) {
+        return fail("S1: tick 1 flush report not clean");
+    }
+    ob_frozen = true;
+    if (!world.has<Frozen>(b)) {
+        return fail("S1: B must have Frozen after flush");
+    }
+
+    // Tick 2: only A moves (count==1), B keeps same handle and stays at 8.0.
+    world.reset_counters();
+    match run_move_query(&mut world, &mut plan, &step, use_batch) {
+        ok() => {}
+        err(_) => {
+            return fail("S1: tick 2 movement query failed");
+        }
+    }
+    oa.x += 2.0 * step.dt;
+    if (!ob_frozen) {
+        ob.x += -4.0 * step.dt;
+    }
+    if (world.counters().visited_rows != 1) {
+        return fail("S1: tick 2 expected 1 matched row");
+    }
+    if (!world.alive(b)) {
+        return fail("S1: tick 2 B handle must remain valid");
+    }
+    if (!check_pos_x(&world, a, oa.x, "S1: tick 2 A.x mismatch")) {
+        return false;
+    }
+    if (!check_pos_x(&world, b, ob.x, "S1: tick 2 B.x mismatch")) {
+        return false;
+    }
+    if (!check_pos_x(&world, c, oc.x, "S1: tick 2 C.x mismatch")) {
+        return false;
+    }
+    if (oa.x != 2.0 || ob.x != 8.0 || oc.x != 7.0) {
+        return fail("S1: tick 2 oracle mismatch");
+    }
+
+    // Thaw B at exclusive boundary without reconstructing query plan.
+    match world.remove<Frozen>(b) {
+        ok() => {}
+        err(_) => {
+            return fail("S1: exclusive remove<Frozen>(B) failed");
+        }
+    }
+    ob_frozen = false;
+
+    // Tick 3: B matches original plan again (count==2), A.x==3, B.x==6, C.x==7.
+    world.reset_counters();
+    match run_move_query(&mut world, &mut plan, &step, use_batch) {
+        ok() => {}
+        err(_) => {
+            return fail("S1: tick 3 movement query failed");
+        }
+    }
+    oa.x += 2.0 * step.dt;
+    if (!ob_frozen) {
+        ob.x += -4.0 * step.dt;
+    }
+    if (world.counters().visited_rows != 2) {
+        return fail("S1: tick 3 expected 2 matched rows after thaw");
+    }
+    if (!check_pos_x(&world, a, oa.x, "S1: tick 3 A.x mismatch")) {
+        return false;
+    }
+    if (!check_pos_x(&world, b, ob.x, "S1: tick 3 B.x mismatch")) {
+        return false;
+    }
+    if (!check_pos_x(&world, c, oc.x, "S1: tick 3 C.x mismatch")) {
+        return false;
+    }
+    if (oa.x != 3.0 || ob.x != 6.0 || oc.x != 7.0) {
+        return fail("S1: tick 3 oracle mismatch");
+    }
+
+    // Queue destroy(A) and flush.
+    match cmds.destroy(a) {
+        ok() => {}
+        err(_) => {
+            return fail("S1: enqueue destroy(A) failed");
+        }
+    }
+    let rep2 = match world.flush_commands(&mut cmds) {
+        ok(r) => move r,
+        err(_) => {
+            return fail("S1: destroy flush failed");
+        }
+    };
+    if (!rep2.is_clean() || rep2.applied != 1) {
+        return fail("S1: destroy flush report not clean");
+    }
+    if (world.alive(a)) {
+        return fail("S1: A must be stale after destroy");
+    }
+    if (world.entity_count() != 2) {
+        return fail("S1: expected 2 surviving entities");
+    }
+    if (!world.alive(b) || !world.alive(c)) {
+        return fail("S1: surviving entities B and C must remain alive");
+    }
+    if (world.location_of(b) == null || world.location_of(c) == null) {
+        return fail("S1: surviving directory entries must be valid");
+    }
+    if (!check_pos_x(&world, b, 6.0, "S1: post-destroy B.x mismatch")) {
+        return false;
+    }
+    if (!check_pos_x(&world, c, 7.0, "S1: post-destroy C.x mismatch")) {
+        return false;
+    }
+    return true;
+}
+
+fn scenario_1(): bool {
+    if (!run_scenario_1_pass(S1Mode.row_default)) {
+        return fail("S1: pass 1 (row callbacks) failed");
+    }
+    if (!run_scenario_1_pass(S1Mode.batch_default)) {
+        return fail("S1: pass 2 (batch callbacks) failed");
+    }
+    if (!run_scenario_1_pass(S1Mode.batch_cap_one)) {
+        return fail("S1: pass 3 (forced block capacity 1) failed");
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2 (§11.2): Expiring projectiles and dropped objects
+// ---------------------------------------------------------------------------
+
+struct ExpiryCtx {
+    cmds: Commands;
+    expiring: ArrayList<Entity>;
+    enqueue_err: EcsError?;
+}
+
+fn decrement_lifetime(e: Entity, rem: &mut RemainingTicks, ctx: &mut ExpiryCtx) {
+    if (rem.ticks > 0) {
+        rem.ticks -= 1;
+        if (rem.ticks == 0) {
+            ctx.expiring.push(e);
+            match ctx.cmds.destroy(e) {
+                ok() => {}
+                err(err_val) => {
+                    ctx.enqueue_err = err_val;
+                }
+            }
+        }
+    }
+}
+
+type DecrementFn = fn(Entity, &mut RemainingTicks, &mut ExpiryCtx);
+
+fn spawn_projectile(
+    w: &mut World,
+    seed: &mut u64,
+    ticks: u32,
+    logical_id: u64,
+): Entity? {
+    let rx = (next_seed(seed) % 100) as f32;
+    let vx = ((next_seed(seed) % 7) + 1) as f32;
+    let kind = (next_seed(seed) % 5) as u32;
+    let e = match w.create_quad(
+        Position { x: rx, y: 0.0, z: 0.0 },
+        Velocity { x: vx, y: 0.0, z: 0.0 },
+        RemainingTicks { ticks: ticks },
+        LogicalId { id: logical_id },
+    ) {
+        ok(h) => h,
+        err(_) => {
+            return null;
+        }
+    };
+    match w.add(e, ItemKind { kind: kind }) {
+        ok() => {
+            return e;
+        }
+        err(_) => {
+            return null;
+        }
+    }
+}
+
+fn wins_arbitration(a: &PickupAttempt, b: &PickupAttempt): bool {
+    if (a.input_seq < b.input_seq) {
+        return true;
+    }
+    if (a.input_seq > b.input_seq) {
+        return false;
+    }
+    return a.participant_id < b.participant_id;
+}
+
+fn scenario_2(): bool {
+    // Part A: 3 expiring projectiles with initial lifetimes 1, 2, 3.
+    var world = World.create();
+    var seed: u64 = 123456789;
+
+    var move_plan = match world.prepare_write_read<Position, Velocity>() {
+        ok(p) => move p,
+        err(_) => {
+            return fail("S2A: prepare move_plan failed");
+        }
+    };
+    var life_plan = match world.prepare_write_entity<RemainingTicks>() {
+        ok(p) => move p,
+        err(_) => {
+            return fail("S2A: prepare life_plan failed");
+        }
+    };
+
+    var expected_ids: u64[3] = [101, 102, 103];
+    if let _h = spawn_projectile(&mut world, &mut seed, 1, expected_ids[0]) {} else {
+        return fail("S2A: spawn p0 failed");
+    }
+    if let _h = spawn_projectile(&mut world, &mut seed, 2, expected_ids[1]) {} else {
+        return fail("S2A: spawn p1 failed");
+    }
+    if let _h = spawn_projectile(&mut world, &mut seed, 3, expected_ids[2]) {} else {
+        return fail("S2A: spawn p2 failed");
+    }
+
+    let step = Step { dt: 1.0 };
+    var removals = ArrayList<RemovalRec>.new();
+    var tick: u32 = 1;
+    while (tick <= 3) {
+        match run_move_query(&mut world, &mut move_plan, &step, false) {
+            ok() => {}
+            err(_) => {
+                return fail("S2A: projectile movement failed");
+            }
+        }
+        var ectx = ExpiryCtx {
+            cmds: world.new_commands(),
+            expiring: ArrayList<Entity>.new(),
+            enqueue_err: null,
+        };
+        match world.each_write_entity<
+            RemainingTicks,
+            ExpiryCtx,
+            DecrementFn
+        >(&mut life_plan, &mut ectx, decrement_lifetime,) {
+            ok() => {}
+            err(_) => {
+                return fail("S2A: decrement lifetime query failed");
+            }
+        }
+        if (ectx.enqueue_err != null) {
+            return fail("S2A: failed to enqueue destroy for expired projectile");
+        }
+
+        // Verify pre-flush live count unchanged (3, 2, 1).
+        let expected_pre = (4 - tick) as usize;
+        if (world.entity_count() != expected_pre) {
+            return fail("S2A: pre-flush live count mismatch");
+        }
+
+        // Capture removal records BEFORE flush.
+        var ri: usize = 0;
+        while (ri < ectx.expiring.len()) {
+            let ex = ectx.expiring[ri];
+            if let lid = read_logical_id(&world, ex) {
+                removals.push(RemovalRec { entity: ex, logical_id: lid, tick: tick });
+            } else {
+                return fail("S2A: failed to read logical id before flush");
+            }
+            ri += 1;
+        }
+
+        let rep = match world.flush_commands(&mut ectx.cmds) {
+            ok(r) => move r,
+            err(_) => {
+                return fail("S2A: flush expiring projectiles failed");
+            }
+        };
+        if (!rep.is_clean() || rep.applied != 1) {
+            return fail("S2A: expiry flush report mismatch");
+        }
+
+        // Post-flush live counts must be strictly 2, 1, 0.
+        let expected_post = (3 - tick) as usize;
+        if (world.entity_count() != expected_post) {
+            return fail("S2A: post-flush live count mismatch");
+        }
+        tick += 1;
+    }
+
+    if (removals.len() != 3) {
+        return fail("S2A: expected 3 removal records");
+    }
+    var expected_tick: u32 = 1;
+    var k: usize = 0;
+    while (k < 3) {
+        if (
+            removals[k].logical_id != expected_ids[k] || removals[k].tick != expected_tick
+        ) {
+            return fail("S2A: removal record mismatch");
+        }
+        if (world.alive(removals[k].entity)) {
+            return fail("S2A: removed projectile must be dead");
+        }
+        expected_tick += 1;
+        k += 1;
+    }
+
+    // Part B: Destroy entity, reuse its directory slot, replay stale command.
+    var w_reuse = World.create();
+    let old_ent = match w_reuse.create_pair(
+        Position { x: 1.0, y: 2.0, z: 3.0 },
+        LogicalId { id: 1001 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S2B: create old_ent failed");
+        }
+    };
+    let old_loc = if let loc = w_reuse.location_of(
+        old_ent
+    ) {
+        loc
+    } else {
+        return fail("S2B: old_ent missing location");
+    };
+    match w_reuse.destroy(old_ent) {
+        ok() => {}
+        err(_) => {
+            return fail("S2B: destroy old_ent failed");
+        }
+    }
+    let new_ent = match w_reuse.create_pair(
+        Position { x: 42.0, y: 5.0, z: 6.0 },
+        LogicalId { id: 2002 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S2B: create new_ent failed");
+        }
+    };
+    let new_loc = if let loc = w_reuse.location_of(
+        new_ent
+    ) {
+        loc
+    } else {
+        return fail("S2B: new_ent missing location");
+    };
+    if (old_ent == new_ent) {
+        return fail("S2B: reused handle must differ in generation");
+    }
+    if (old_loc != new_loc) {
+        return fail("S2B: expected slot reuse at same storage location");
+    }
+
+    var stale_cmds = w_reuse.new_commands();
+    match stale_cmds.destroy(old_ent) {
+        ok() => {}
+        err(_) => {
+            return fail("S2B: enqueue stale destroy failed");
+        }
+    }
+    match stale_cmds.replace(old_ent, Position { x: -999.0, y: 0.0, z: 0.0 }) {
+        ok() => {}
+        err(_) => {
+            return fail("S2B: enqueue stale replace failed");
+        }
+    }
+    match stale_cmds.add_tag<Frozen>(old_ent) {
+        ok() => {}
+        err(_) => {
+            return fail("S2B: enqueue stale add_tag failed");
+        }
+    }
+    let stale_rep = match w_reuse.flush_commands(&mut stale_cmds) {
+        ok(r) => move r,
+        err(_) => {
+            return fail("S2B: flush stale commands failed");
+        }
+    };
+    if (
+        stale_rep.applied != 0 || stale_rep.rejected != 3 || stale_rep.samples.len() != 3
+    ) {
+        return fail("S2B: stale commands must all be rejected");
+    }
+    var si: usize = 0;
+    while (si < 3) {
+        if (stale_rep.samples[si].kind != CommandRejectKind.stale_entity) {
+            return fail("S2B: expected stale_entity rejection kind");
+        }
+        si += 1;
+    }
+    if (!w_reuse.alive(new_ent) || w_reuse.has<Frozen>(new_ent)) {
+        return fail("S2B: new occupant liveness or tag altered");
+    }
+    if (!check_pos_x(&w_reuse, new_ent, 42.0, "S2B: new occupant position altered")) {
+        return false;
+    }
+    if let nlid = read_logical_id(&w_reuse, new_ent) {
+        if (nlid != 2002) {
+            return fail("S2B: new occupant logical id altered");
+        }
+    } else {
+        return fail("S2B: failed to read new occupant logical id");
+    }
+
+    // Part C: Two pickup attempts for one dropped object on the same tick.
+    var w_pick = World.create();
+    let drop_ent = match w_pick.create_triple(
+        Position { x: 3.0, y: 0.0, z: 0.0 },
+        ItemKind { kind: 7 },
+        LogicalId { id: 3003 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S2C: create dropped object failed");
+        }
+    };
+    var attempts: PickupAttempt[2] = [
+        PickupAttempt { input_seq: 12, participant_id: 2, target: drop_ent },
+        PickupAttempt { input_seq: 12, participant_id: 1, target: drop_ent },
+    ];
+    var winner = attempts[0];
+    if (wins_arbitration(&attempts[1], &winner)) {
+        winner = attempts[1];
+    }
+    var inventory_credits: u32[3] = [0, 0, 0];
+    var total_credits: u32 = 0;
+    var pick_cmds = w_pick.new_commands();
+    if (w_pick.alive(winner.target)) {
+        let pid = winner.participant_id as usize;
+        inventory_credits[pid] += 1;
+        total_credits += 1;
+        match pick_cmds.destroy(winner.target) {
+            ok() => {}
+            err(_) => {
+                return fail("S2C: enqueue pickup destroy failed");
+            }
+        }
+    }
+    let pick_rep = match w_pick.flush_commands(&mut pick_cmds) {
+        ok(r) => move r,
+        err(_) => {
+            return fail("S2C: flush pickup destroy failed");
+        }
+    };
+    if (!pick_rep.is_clean() || pick_rep.applied != 1) {
+        return fail("S2C: pickup flush report mismatch");
+    }
+    if (total_credits != 1 || inventory_credits[1] != 1 || inventory_credits[2] != 0) {
+        return fail("S2C: arbitration must credit winning participant exactly once");
+    }
+    if (w_pick.alive(drop_ent) || w_pick.entity_count() != 0) {
+        return fail("S2C: dropped object must be destroyed after pickup");
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3 (§11.3): Combat, independent observers and extraction
+// ---------------------------------------------------------------------------
+
+struct ExtractCtx {
+    rows: Cell<usize>;
+}
+
+fn extract_snapshot(w: &World, entities: Slice<Entity>): ArrayList<SnapRow> {
+    var rows = ArrayList<SnapRow>.new();
+    var i: usize = 0;
+    while (i < entities.len()) {
+        let e = entities[i];
+        if (w.alive(e)) {
+            if let lid = read_logical_id(w, e) {
+                if let p = read_pos(w, e) {
+                    let hp = if let h = read_health(w, e) { h } else { 0 };
+                    rows.push(
+                        SnapRow {
+                            logical_id: lid,
+                            x: p.x,
+                            y: p.y,
+                            z: p.z,
+                            hp: hp,
+                            alive: !w.has<Dead>(e),
+                        },
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+    sort_snap_rows(&mut rows);
+    return rows;
+}
+
+fn apply_damage(
+    w: &mut World,
+    target: Entity,
+    amount: i32,
+    cmds: &mut Commands,
+): DamageDecision? {
+    var decision = DamageDecision { entity: target, logical_id: 0, new_hp: 0, died: false, };
+    if let lid = read_logical_id(w, target) {
+        decision.logical_id = lid;
+    } else {
+        return null;
+    }
+    match w.edit(
+        target,
+        fn(h: &mut Health): i32 {
+            let before = h.hp;
+            let after = if (before > amount) { before - amount } else { 0 };
+            h.hp = after;
+            return before;
+        },
+    ) {
+        ok(before) => {
+            if let after = read_health(w, target) {
+                decision.new_hp = after;
+                if (before > 0 && after == 0) {
+                    decision.died = true;
+                    match cmds.add_tag<Dead>(target) {
+                        ok() => {}
+                        err(_) => {
+                            return null;
+                        }
+                    }
+                }
+                return decision;
+            }
+            return null;
+        }
+        err(_) => {
+            return null;
+        }
+    }
+}
+
+fn scenario_3(): bool {
+    // Part A: Combat damage with saturating floor 0 and Dead tag exclusion.
+    var world = World.create();
+
+    var move_plan = match world.prepare_write_read<Position, Velocity>() {
+        ok(p) => move p,
+        err(_) => {
+            return fail("S3A: prepare move_plan failed");
+        }
+    };
+    match world.plan_exclude_tag<Dead>(&mut move_plan) {
+        ok() => {}
+        err(_) => {
+            return fail("S3A: plan_exclude_tag<Dead> failed");
+        }
+    }
+
+    let target = match world.create_quad(
+        Position { x: 0.0, y: 0.0, z: 0.0 },
+        Velocity { x: 5.0, y: 0.0, z: 0.0 },
+        Health { hp: 10 },
+        LogicalId { id: 20 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S3A: create target failed");
+        }
+    };
+    let bystander_a = match world.create_quad(
+        Position { x: 1.0, y: 0.0, z: 0.0 },
+        Velocity { x: 0.0, y: 0.0, z: 0.0 },
+        Health { hp: 50 },
+        LogicalId { id: 30 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S3A: create bystander_a failed");
+        }
+    };
+    let bystander_b = match world.create_quad(
+        Position { x: 2.0, y: 0.0, z: 0.0 },
+        Velocity { x: 0.0, y: 0.0, z: 0.0 },
+        Health { hp: 75 },
+        LogicalId { id: 10 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S3A: create bystander_b failed");
+        }
+    };
+
+    var cmds = world.new_commands();
+    var death_count: u32 = 0;
+
+    if let d1 = apply_damage(&mut world, target, 4, &mut cmds) {
+        if (d1.new_hp != 6 || d1.died) {
+            return fail("S3A: damage 4 must leave hp=6 with no death");
+        }
+        if (d1.died) {
+            death_count += 1;
+        }
+    } else {
+        return fail("S3A: apply_damage 4 failed");
+    }
+
+    if let d2 = apply_damage(&mut world, target, 9, &mut cmds) {
+        if (d2.new_hp != 0 || !d2.died) {
+            return fail("S3A: damage 9 must saturate hp=0 and emit death");
+        }
+        if (d2.died) {
+            death_count += 1;
+        }
+    } else {
+        return fail("S3A: apply_damage 9 failed");
+    }
+    if (death_count != 1) {
+        return fail("S3A: expected exactly 1 death decision");
+    }
+    if (world.has<Dead>(target)) {
+        return fail("S3A: Dead tag must not appear before flush");
+    }
+
+    let rep = match world.flush_commands(&mut cmds) {
+        ok(r) => move r,
+        err(_) => {
+            return fail("S3A: flush Dead tag failed");
+        }
+    };
+    if (!rep.is_clean() || rep.applied != 1 || !world.has<Dead>(target)) {
+        return fail("S3A: target must carry Dead tag after flush");
+    }
+
+    // Verify movement query excluding Dead skips target.
+    let step = Step { dt: 1.0 };
+    match run_move_query(&mut world, &mut move_plan, &step, false) {
+        ok() => {}
+        err(_) => {
+            return fail("S3A: movement query excluding Dead failed");
+        }
+    }
+    if (!check_pos_x(&world, target, 0.0, "S3A: dead target must not move")) {
+        return false;
+    }
+
+    // Part B: Owned snapshot extraction sorted by logical ID; survives migrate & destroy.
+    let all_ents: Entity[3] = [target, bystander_a, bystander_b];
+    let snapshot = extract_snapshot(&world, &all_ents);
+    if (snapshot.len() != 3) {
+        return fail("S3B: expected 3 rows in extracted snapshot");
+    }
+    if (
+        snapshot[0].logical_id != 10 || snapshot[1].logical_id != 20 ||
+            snapshot[2].logical_id != 30
+    ) {
+        return fail("S3B: snapshot must be sorted by logical_id");
+    }
+
+    // Migrate and destroy target after snapshot extraction.
+    match world.add_tag<Frozen>(target) {
+        ok() => {}
+        err(_) => {
+            return fail("S3B: migrate target with Frozen failed");
+        }
+    }
+    match world.replace(target, Position { x: 999.0, y: 999.0, z: 999.0 }) {
+        ok() => {}
+        err(_) => {
+            return fail("S3B: mutate target position failed");
+        }
+    }
+    match world.destroy(target) {
+        ok() => {}
+        err(_) => {
+            return fail("S3B: destroy target failed");
+        }
+    }
+    if (world.alive(target)) {
+        return fail("S3B: target must be dead after destroy");
+    }
+    // Verify prior owned snapshot retains exact pre-destruction values.
+    if (
+        snapshot[1].logical_id != 20 || snapshot[1].x != 0.0 || snapshot[1].hp != 0 ||
+            snapshot[1].alive
+    ) {
+        return fail("S3B: extracted snapshot mutated after world destruction");
+    }
+    if (snapshot[0].hp != 75 || snapshot[2].hp != 50) {
+        return fail("S3B: bystander snapshot values corrupted");
+    }
+
+    // Confirm query plan prepared with read_read also works independently.
+    var rr_plan = match world.prepare_read_read<Position, LogicalId>() {
+        ok(p) => move p,
+        err(_) => {
+            return fail("S3B: prepare_read_read failed");
+        }
+    };
+    let ectx = ExtractCtx { rows: Cell<usize>.new(0) };
+    match world.each_read_pair<
+        Position,
+        LogicalId,
+        ExtractCtx,
+        fn(&Position, &LogicalId, &ExtractCtx)
+    >(
+        &mut rr_plan,
+        &ectx,
+        fn(_p: &Position, _l: &LogicalId, c: &ExtractCtx) {
+            c.rows.set(c.rows.get() + 1);
+        },
+    ) {
+        ok() => {}
+        err(_) => {
+            return fail("S3B: each_read_pair failed");
+        }
+    }
+    if (ectx.rows.get() != 2) {
+        return fail("S3B: expected 2 surviving rows in read_read scan");
+    }
+
+    // Part C: Independent fast (every tick) and slow (every 3rd tick) observers across
+    // spawns, updates, destructions, and directory slot reuse.
+    var w_obs = World.create();
+    var fast = Observer.new();
+    var slow = Observer.new();
+    var live_ents = ArrayList<Entity>.new();
+    var slow_saw_removed_reused = false;
+    var slow_saw_spawned_reused = false;
+
+    // Seed initial entity L=1 (will be destroyed and have its slot reused between slow polls).
+    let e_l1 = match w_obs.create_triple(
+        Position { x: 10.0, y: 0.0, z: 0.0 },
+        Health { hp: 100 },
+        LogicalId { id: 1 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S3C: create L1 failed");
+        }
+    };
+    live_ents.push(e_l1);
+    let loc_l1 = if let loc = w_obs.location_of(
+        e_l1
+    ) {
+        loc
+    } else {
+        return fail("S3C: L1 missing location");
+    };
+
+    // Baseline tick 0: both observers record L1.
+    let snap0 = extract_snapshot(&w_obs, live_ents.as_slice());
+    let _fd0 = fast.poll(&snap0);
+    let _sd0 = slow.poll(&snap0);
+    if (
+        !snap_lists_equal(&fast.last_seen, &snap0) ||
+            !snap_lists_equal(&slow.last_seen, &snap0)
+    ) {
+        return fail("S3C: tick 0 observer baseline mismatch");
+    }
+
+    // Tick 1 (fast only): spawn L2 (distinct archetype so L1 stays sole row in its archetype)
+    // and update L1.
+    let e_l2 = match w_obs.create_quad(
+        Position { x: 20.0, y: 0.0, z: 0.0 },
+        Health { hp: 80 },
+        LogicalId { id: 2 },
+        ItemKind { kind: 1 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S3C: create L2 failed");
+        }
+    };
+    live_ents.push(e_l2);
+    match w_obs.replace(e_l1, Position { x: 15.0, y: 0.0, z: 0.0 }) {
+        ok() => {}
+        err(_) => {
+            return fail("S3C: update L1 failed");
+        }
+    }
+    let snap1 = extract_snapshot(&w_obs, live_ents.as_slice());
+    let fd1 = fast.poll(&snap1);
+    if (
+        !contains_u64(&fd1.spawned, 2) || !contains_u64(&fd1.updated, 1) ||
+            !snap_lists_equal(&fast.last_seen, &snap1)
+    ) {
+        return fail("S3C: tick 1 fast observer mismatch");
+    }
+
+    // Tick 2 (fast only): destroy L1 and immediately spawn L3 reusing L1's slot.
+    match w_obs.destroy(e_l1) {
+        ok() => {}
+        err(_) => {
+            return fail("S3C: destroy L1 failed");
+        }
+    }
+    let e_l3 = match w_obs.create_triple(
+        Position { x: 30.0, y: 0.0, z: 0.0 },
+        Health { hp: 60 },
+        LogicalId { id: 3 },
+    ) {
+        ok(e) => e,
+        err(_) => {
+            return fail("S3C: create L3 failed");
+        }
+    };
+    let loc_l3 = if let loc = w_obs.location_of(
+        e_l3
+    ) {
+        loc
+    } else {
+        return fail("S3C: L3 missing location");
+    };
+    if (loc_l3 != loc_l1 || e_l3 == e_l1) {
+        return fail("S3C: L3 must reuse L1 directory slot with new generation");
+    }
+    live_ents.push(e_l3);
+    let snap2 = extract_snapshot(&w_obs, live_ents.as_slice());
+    let fd2 = fast.poll(&snap2);
+    if (
+        !contains_u64(&fd2.removed, 1) || !contains_u64(&fd2.spawned, 3) ||
+            !snap_lists_equal(&fast.last_seen, &snap2)
+    ) {
+        return fail("S3C: tick 2 fast observer mismatch");
+    }
+
+    // Tick 3 (fast AND slow): update L2 health; slow observer polls for the first time since tick 0.
+    match w_obs.replace(e_l2, Health { hp: 40 }) {
+        ok() => {}
+        err(_) => {
+            return fail("S3C: update L2 failed");
+        }
+    }
+    let snap3 = extract_snapshot(&w_obs, live_ents.as_slice());
+    let fd3 = fast.poll(&snap3);
+    let sd3 = slow.poll(&snap3);
+    if (
+        !contains_u64(&fd3.updated, 2) || !snap_lists_equal(&fast.last_seen, &snap3)
+    ) {
+        return fail("S3C: tick 3 fast observer mismatch");
+    }
+    if (contains_u64(&sd3.removed, 1)) {
+        slow_saw_removed_reused = true;
+    }
+    if (contains_u64(&sd3.spawned, 3)) {
+        slow_saw_spawned_reused = true;
+    }
+    if (
+        !slow_saw_removed_reused || !slow_saw_spawned_reused ||
+            !contains_u64(&sd3.spawned, 2) || !snap_lists_equal(&slow.last_seen, &snap3)
+    ) {
+        return fail("S3C: tick 3 slow observer failed to match oracle or detect reused slot");
+    }
+
+    // Tick 4 (fast only): destroy L2.
+    match w_obs.destroy(e_l2) {
+        ok() => {}
+        err(_) => {
+            return fail("S3C: destroy L2 failed");
+        }
+    }
+    let snap4 = extract_snapshot(&w_obs, live_ents.as_slice());
+    let fd4 = fast.poll(&snap4);
+    if (
+        !contains_u64(&fd4.removed, 2) || !snap_lists_equal(&fast.last_seen, &snap4)
+    ) {
+        return fail("S3C: tick 4 fast observer mismatch");
+    }
+
+    // Tick 5 (fast only): update L3 position.
+    match w_obs.replace(e_l3, Position { x: 33.0, y: 1.0, z: 0.0 }) {
+        ok() => {}
+        err(_) => {
+            return fail("S3C: update L3 failed");
+        }
+    }
+    let snap5 = extract_snapshot(&w_obs, live_ents.as_slice());
+    let fd5 = fast.poll(&snap5);
+    if (
+        !contains_u64(&fd5.updated, 3) || !snap_lists_equal(&fast.last_seen, &snap5)
+    ) {
+        return fail("S3C: tick 5 fast observer mismatch");
+    }
+
+    // Tick 6 (fast AND slow): both observers must match final oracle snapshot.
+    let snap6 = extract_snapshot(&w_obs, live_ents.as_slice());
+    let _fd6 = fast.poll(&snap6);
+    let sd6 = slow.poll(&snap6);
+    if (!contains_u64(&sd6.removed, 2) || !contains_u64(&sd6.updated, 3)) {
+        return fail("S3C: tick 6 slow observer delta mismatch");
+    }
+    if (
+        !snap_lists_equal(&fast.last_seen, &snap6) ||
+            !snap_lists_equal(&slow.last_seen, &snap6)
+    ) {
+        return fail("S3C: tick 6 observers disagree with oracle snapshot");
+    }
+    return true;
+}
+
+fn main(): i32 {
+    if (!scenario_1()) {
+        return 1;
+    }
+    if (!scenario_2()) {
+        return 2;
+    }
+    if (!scenario_3()) {
+        return 3;
+    }
+    return 0;
+}

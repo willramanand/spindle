@@ -1,0 +1,2546 @@
+/// Standalone differential and correctness test suite (§11.4) for Spindle ECS.
+module differential;
+
+import spindle::{
+    CommandRejectKind,
+    Commands,
+    EcsError,
+    Entity,
+    FlushReport,
+    World,
+    WorldCounters,
+    add_exclude_tag,
+    add_require_tag,
+    exec_batches_read,
+    exec_batches_read_read,
+    exec_read,
+    exec_read_read,
+    prepare_read,
+    prepare_read_read,
+};
+import std::cell::Cell;
+import std::collection::{ArrayList, Map};
+import std::io::stdio;
+import std::shared::Shared;
+import std::string::StringView;
+
+const FIXED_SEEDS: u64[10] = [
+    0x0000000000000001,
+    0x243F6A8885A308D3,
+    0x13198A2E03707344,
+    0xA4093822299F31D0,
+    0x082EFA98EC4E6C89,
+    0x452821E638D01377,
+    0xBE5466CF34E90C6C,
+    0xC0AC29B7C97C50DD,
+    0x3F84D5B5B5470917,
+    0x9216D5D98979FB1B,
+];
+
+const DEFAULT_OPS_PER_SEED: usize = 2000;
+const FORCED_CAP_OPS_PER_SEED: usize = 500;
+const QUERY_CHECK_INTERVAL: usize = 100;
+const FIRST_GEN_NEAR_MAX: u32 = 0xFFFFFFFE;
+
+fn is_err(res: Result<void, EcsError>, expected: EcsError): bool {
+    match res {
+        ok() => {
+            return false;
+        }
+        err(e) => {
+            return e == expected;
+        }
+    }
+}
+
+fn is_err_i32(res: Result<i32, EcsError>, expected: EcsError): bool {
+    match res {
+        ok(_) => {
+            return false;
+        }
+        err(e) => {
+            return e == expected;
+        }
+    }
+}
+
+fn report_err(seed: u64, op_idx: usize, msg: StringView) {
+    match stdio::eprintln($"DIFFERENTIAL FAIL seed={seed} op={op_idx}: {msg}") {
+        ok() => {}
+        err(_) => {
+            // Best-effort stderr diagnostic; caller already returns failure status.
+        }
+    }
+}
+
+fn report_section_err(section: StringView, msg: StringView) {
+    match stdio::eprintln($"CORRECTNESS FAIL [{section}]: {msg}") {
+        ok() => {}
+        err(_) => {
+            // Best-effort stderr diagnostic; caller already returns failure status.
+        }
+    }
+}
+
+struct Rng {
+    state: u64;
+}
+
+fn Rng.new(seed: u64): Rng {
+    return Rng { state: seed };
+}
+
+fn Rng.next_u64(self: &mut Self): u64 {
+    self.state = self.state +% 0x9E3779B97F4A7C15;
+    var z: u64 = self.state;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+fn Rng.next_usize(self: &mut Self, bound: usize): usize {
+    return (self.next_u64() % (bound as u64)) as usize;
+}
+
+fn Rng.next_i32(self: &mut Self): i32 {
+    return ((self.next_u64() >> 33) as i32) - 1073741824;
+}
+
+struct Pos {
+    x: i32;
+    y: i32;
+}
+
+struct Vel {
+    dx: i32;
+    dy: i32;
+}
+
+struct Hp {
+    value: i32;
+}
+
+struct TagA {}
+
+struct TagB {}
+
+struct Tracked {
+    id: i32;
+    drops: Shared<Cell<usize>>;
+}
+
+Tracked impl not Copy;
+
+drop fn Tracked(self: &mut Tracked) {
+    let cur = self.drops.get().get();
+    self.drops.get().set(cur + 1);
+}
+
+struct ExtraTracked {
+    tag: u64;
+    drops: Shared<Cell<usize>>;
+}
+
+ExtraTracked impl not Copy;
+
+drop fn ExtraTracked(self: &mut ExtraTracked) {
+    let cur = self.drops.get().get();
+    self.drops.get().set(cur + 1);
+}
+
+struct OracleEntity {
+    logical_id: u64;
+    entity: Entity;
+    alive: bool;
+    has_pos: bool;
+    pos: Pos;
+    has_vel: bool;
+    vel: Vel;
+    has_hp: bool;
+    hp: Hp;
+    has_tag_a: bool;
+    has_tag_b: bool;
+    has_tracked: bool;
+    tracked_id: i32;
+}
+
+fn OracleEntity.empty(logical_id: u64, entity: Entity): OracleEntity {
+    return OracleEntity {
+        logical_id: logical_id,
+        entity: entity,
+        alive: true,
+        has_pos: false,
+        pos: Pos { x: 0, y: 0 },
+        has_vel: false,
+        vel: Vel { dx: 0, dy: 0 },
+        has_hp: false,
+        hp: Hp { value: 0 },
+        has_tag_a: false,
+        has_tag_b: false,
+        has_tracked: false,
+        tracked_id: 0,
+    };
+}
+
+enum PendingKind {
+    add_pos,
+    add_vel,
+    add_hp,
+    add_tracked,
+    add_tag_a,
+    add_tag_b,
+    replace_pos,
+    replace_vel,
+    replace_hp,
+    replace_tracked,
+    remove_pos,
+    remove_vel,
+    remove_hp,
+    remove_tag_a,
+    remove_tag_b,
+    remove_tracked,
+    destroy,
+}
+
+struct PendingCmd {
+    logical_id: u64;
+    kind: PendingKind;
+    v0: i32;
+    v1: i32;
+}
+
+struct Oracle {
+    entities: Map<u64, OracleEntity>;
+    ids: ArrayList<u64>;
+    live_ids: ArrayList<u64>;
+    next_logical_id: u64;
+    live_count: usize;
+    drops: Shared<Cell<usize>>;
+    tracked_created: usize;
+    tracked_live: usize;
+    tracked_queued: usize;
+    pending: ArrayList<PendingCmd>;
+}
+
+fn Oracle.new(drops: Shared<Cell<usize>>): Oracle {
+    return Oracle {
+        entities: Map<u64, OracleEntity>.with_seed(0xD1FF5EED00000001, 0xD1FF5EED00000002),
+        ids: ArrayList<u64>.new(),
+        live_ids: ArrayList<u64>.new(),
+        next_logical_id: 1,
+        live_count: 0,
+        drops: move drops,
+        tracked_created: 0,
+        tracked_live: 0,
+        tracked_queued: 0,
+        pending: ArrayList<PendingCmd>.new(),
+    };
+}
+
+fn Oracle.new_tracked(self: &mut Self, id: i32): Tracked {
+    self.tracked_created += 1;
+    return Tracked { id: id, drops: self.drops.clone() };
+}
+
+fn Oracle.insert_live(self: &mut Self, oe: OracleEntity) {
+    let lid = oe.logical_id;
+    let _prev = self.entities.insert(lid, oe);
+    self.ids.push(lid);
+    self.live_ids.push(lid);
+    self.live_count += 1;
+    if (oe.has_tracked) {
+        self.tracked_live += 1;
+    }
+}
+
+fn Oracle.remove_live_id(self: &mut Self, lid: u64) {
+    var i: usize = 0;
+    while (i < self.live_ids.len()) {
+        if (self.live_ids[i] == lid) {
+            let _removed = self.live_ids.swap_remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn Oracle.pick_any_id(self: &Self, rng: &mut Rng): u64? {
+    if (self.ids.is_empty()) {
+        return null;
+    }
+    return self.ids[rng.next_usize(self.ids.len())];
+}
+
+fn Oracle.pick_live_id(self: &Self, rng: &mut Rng): u64? {
+    if (self.live_ids.is_empty()) {
+        return null;
+    }
+    return self.live_ids[rng.next_usize(self.live_ids.len())];
+}
+
+fn Oracle.pick_target_id(self: &Self, rng: &mut Rng): u64? {
+    if (self.ids.is_empty()) {
+        return null;
+    }
+    // 80% live (when available), 20% arbitrary (includes stale/destroyed handles)
+    if (!self.live_ids.is_empty() && rng.next_usize(5) != 0) {
+        return self.pick_live_id(rng);
+    }
+    return self.pick_any_id(rng);
+}
+
+fn Oracle.check_drop_balance(self: &Self, seed: u64, op_idx: usize): bool {
+    let dropped = self.drops.get().get();
+    let expected = self.tracked_live + self.tracked_queued + dropped;
+    if (self.tracked_created != expected) {
+        match stdio::eprintln(
+            $"DIFFERENTIAL FAIL seed={seed} op={op_idx}: drop imbalance created={self.tracked_created} live={self.tracked_live} queued={self.tracked_queued} dropped={dropped}"
+        ) {
+            ok() => {}
+            err(_) => {
+                // Best-effort stderr diagnostic; caller already returns false.
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+fn Oracle.apply_pending_cmd(self: &mut Self, cmd: PendingCmd): bool {
+    if let oe = self.entities.get_mut(&cmd.logical_id) {
+        match cmd.kind {
+            .add_pos => {
+                if (!oe.alive || oe.has_pos) {
+                    return false;
+                }
+                oe.has_pos = true;
+                oe.pos = Pos { x: cmd.v0, y: cmd.v1 };
+                return true;
+            }
+            .add_vel => {
+                if (!oe.alive || oe.has_vel) {
+                    return false;
+                }
+                oe.has_vel = true;
+                oe.vel = Vel { dx: cmd.v0, dy: cmd.v1 };
+                return true;
+            }
+            .add_hp => {
+                if (!oe.alive || oe.has_hp) {
+                    return false;
+                }
+                oe.has_hp = true;
+                oe.hp = Hp { value: cmd.v0 };
+                return true;
+            }
+            .add_tracked => {
+                if (!oe.alive || oe.has_tracked) {
+                    return false;
+                }
+                oe.has_tracked = true;
+                oe.tracked_id = cmd.v0;
+                self.tracked_live += 1;
+                return true;
+            }
+            .add_tag_a => {
+                if (!oe.alive || oe.has_tag_a) {
+                    return false;
+                }
+                oe.has_tag_a = true;
+                return true;
+            }
+            .add_tag_b => {
+                if (!oe.alive || oe.has_tag_b) {
+                    return false;
+                }
+                oe.has_tag_b = true;
+                return true;
+            }
+            .replace_pos => {
+                if (!oe.alive || !oe.has_pos) {
+                    return false;
+                }
+                oe.pos = Pos { x: cmd.v0, y: cmd.v1 };
+                return true;
+            }
+            .replace_vel => {
+                if (!oe.alive || !oe.has_vel) {
+                    return false;
+                }
+                oe.vel = Vel { dx: cmd.v0, dy: cmd.v1 };
+                return true;
+            }
+            .replace_hp => {
+                if (!oe.alive || !oe.has_hp) {
+                    return false;
+                }
+                oe.hp = Hp { value: cmd.v0 };
+                return true;
+            }
+            .replace_tracked => {
+                if (!oe.alive || !oe.has_tracked) {
+                    return false;
+                }
+                oe.tracked_id = cmd.v0;
+                return true;
+            }
+            .remove_pos => {
+                if (!oe.alive || !oe.has_pos) {
+                    return false;
+                }
+                oe.has_pos = false;
+                return true;
+            }
+            .remove_vel => {
+                if (!oe.alive || !oe.has_vel) {
+                    return false;
+                }
+                oe.has_vel = false;
+                return true;
+            }
+            .remove_hp => {
+                if (!oe.alive || !oe.has_hp) {
+                    return false;
+                }
+                oe.has_hp = false;
+                return true;
+            }
+            .remove_tag_a => {
+                if (!oe.alive || !oe.has_tag_a) {
+                    return false;
+                }
+                oe.has_tag_a = false;
+                return true;
+            }
+            .remove_tag_b => {
+                if (!oe.alive || !oe.has_tag_b) {
+                    return false;
+                }
+                oe.has_tag_b = false;
+                return true;
+            }
+            .remove_tracked => {
+                if (!oe.alive || !oe.has_tracked) {
+                    return false;
+                }
+                oe.has_tracked = false;
+                self.tracked_live -= 1;
+                return true;
+            }
+            .destroy => {
+                if (!oe.alive) {
+                    return false;
+                }
+                let had_tracked = oe.has_tracked;
+                oe.alive = false;
+                oe.has_pos = false;
+                oe.has_vel = false;
+                oe.has_hp = false;
+                oe.has_tag_a = false;
+                oe.has_tag_b = false;
+                oe.has_tracked = false;
+                self.live_count -= 1;
+                if (had_tracked) {
+                    self.tracked_live -= 1;
+                }
+                self.remove_live_id(cmd.logical_id);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct SumAccum {
+    count: Cell<usize>;
+    sum: Cell<i64>;
+    xor_val: Cell<i64>;
+}
+
+fn SumAccum.new(): SumAccum {
+    return SumAccum {
+        count: Cell.new(0),
+        sum: Cell.new(0),
+        xor_val: Cell.new(0)
+    };
+}
+
+fn SumAccum.record(self: &Self, v: i64) {
+    self.count.set(self.count.get() + 1);
+    self.sum.set(self.sum.get() +% v);
+    self.xor_val.set(self.xor_val.get() ^ v);
+}
+
+fn SumAccum.matches(self: &Self, other: &SumAccum): bool {
+    return self.count.get() == other.count.get() && self.sum.get() == other.sum.get() &&
+        self.xor_val.get() == other.xor_val.get();
+}
+
+type PosRowFn = fn(&Pos, &SumAccum);
+type PosBatchFn = fn(Slice<Pos>, &SumAccum);
+type PosVelRowFn = fn(&Pos, &Vel, &SumAccum);
+type PosVelBatchFn = fn(Slice<Pos>, Slice<Vel>, &SumAccum);
+
+fn acc_pos_row(p: &Pos, acc: &SumAccum) {
+    acc.record((p.x as i64) *% 31 +% (p.y as i64));
+}
+
+fn acc_pos_batch(ps: Slice<Pos>, acc: &SumAccum) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        acc.record((ps[i].x as i64) *% 31 +% (ps[i].y as i64));
+        i += 1;
+    }
+}
+
+fn acc_pv_row(p: &Pos, v: &Vel, acc: &SumAccum) {
+    acc.record(
+        (p.x as i64) *% 17 +% (p.y as i64) *% 13 +% (v.dx as i64) *% 7 +% (v.dy as i64)
+    );
+}
+
+fn acc_pv_batch(ps: Slice<Pos>, vs: Slice<Vel>, acc: &SumAccum) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        acc.record(
+            (ps[i].x as i64) *% 17 +% (ps[i].y as i64) *% 13 +% (vs[i].dx as i64) *% 7 +% (vs[i].dy as i64)
+        );
+        i += 1;
+    }
+}
+
+fn acc_pos_x_row(p: &Pos, acc: &SumAccum) {
+    acc.record(p.x);
+}
+
+fn acc_pos_x_batch(ps: Slice<Pos>, acc: &SumAccum) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        acc.record(ps[i].x);
+        i += 1;
+    }
+}
+
+fn verify_queries(world: &mut World, oracle: &Oracle, seed: u64, op_idx: usize): bool {
+    let wid = world.world_id();
+    let wgen = world.generation();
+    var counters = WorldCounters.new();
+
+    // 1. Pos with require(TagA) and exclude(TagB)
+    var exp_filtered = SumAccum.new();
+    var exp_pair = SumAccum.new();
+    var it = oracle.entities.values();
+    while let oe = it.next() {
+        if (!oe.alive) {
+            continue;
+        }
+        if (oe.has_pos && oe.has_tag_a && !oe.has_tag_b) {
+            let h = (oe.pos.x as i64) *% 31 +% (oe.pos.y as i64);
+            exp_filtered.record(h);
+        }
+        if (oe.has_pos && oe.has_vel) {
+            let h = (oe.pos.x as i64) *% 17 +% (oe.pos.y as i64) *% 13 +% (oe.vel.dx as i64) *% 7 +% (oe.vel.dy as i64);
+            exp_pair.record(h);
+        }
+    }
+
+    var plan_pos = match prepare_read<Pos>(wid, wgen, world.registry_mut()) {
+        ok(p) => move p,
+        err(_) => {
+            report_err(seed, op_idx, "prepare_read<Pos> failed");
+            return false;
+        }
+    };
+    match add_require_tag<TagA>(&mut plan_pos, world.registry_mut()) {
+        ok() => {}
+        err(_) => {
+            report_err(seed, op_idx, "add_require_tag<TagA> failed");
+            return false;
+        }
+    }
+    match add_exclude_tag<TagB>(&mut plan_pos, world.registry_mut()) {
+        ok() => {}
+        err(_) => {
+            report_err(seed, op_idx, "add_exclude_tag<TagB> failed");
+            return false;
+        }
+    }
+
+    var row_filtered = SumAccum.new();
+    match exec_read<
+        Pos,
+        SumAccum,
+        PosRowFn
+    >(
+        wid,
+        wgen,
+        world.registry_ref(),
+        world.catalog_ref(),
+        &mut plan_pos,
+        &row_filtered,
+        acc_pos_row,
+        &mut counters,
+    ) {
+        ok() => {}
+        err(_) => {
+            report_err(seed, op_idx, "exec_read<Pos> failed");
+            return false;
+        }
+    }
+    if (!row_filtered.matches(&exp_filtered)) {
+        report_err(seed, op_idx, "exec_read<Pos> (+TagA -TagB) diverged from oracle");
+        return false;
+    }
+
+    var batch_filtered = SumAccum.new();
+    match exec_batches_read<
+        Pos,
+        SumAccum,
+        PosBatchFn
+    >(
+        wid,
+        wgen,
+        world.registry_ref(),
+        world.catalog_ref(),
+        &mut plan_pos,
+        &batch_filtered,
+        acc_pos_batch,
+        &mut counters,
+    ) {
+        ok() => {}
+        err(_) => {
+            report_err(seed, op_idx, "exec_batches_read<Pos> failed");
+            return false;
+        }
+    }
+    if (!batch_filtered.matches(&row_filtered)) {
+        report_err(seed, op_idx, "exec_batches_read<Pos> diverged from exec_read<Pos>");
+        return false;
+    }
+
+    // 2. (Pos, Vel) pair row vs batch vs oracle
+    var plan_pv = match prepare_read_read<Pos, Vel>(wid, wgen, world.registry_mut()) {
+        ok(p) => move p,
+        err(_) => {
+            report_err(seed, op_idx, "prepare_read_read<Pos, Vel> failed");
+            return false;
+        }
+    };
+
+    var row_pair = SumAccum.new();
+    match exec_read_read<
+        Pos,
+        Vel,
+        SumAccum,
+        PosVelRowFn
+    >(
+        wid,
+        wgen,
+        world.registry_ref(),
+        world.catalog_ref(),
+        &mut plan_pv,
+        &row_pair,
+        acc_pv_row,
+        &mut counters,
+    ) {
+        ok() => {}
+        err(_) => {
+            report_err(seed, op_idx, "exec_read_read<Pos, Vel> failed");
+            return false;
+        }
+    }
+    if (!row_pair.matches(&exp_pair)) {
+        report_err(seed, op_idx, "exec_read_read<Pos, Vel> diverged from oracle");
+        return false;
+    }
+
+    var batch_pair = SumAccum.new();
+    match exec_batches_read_read<
+        Pos,
+        Vel,
+        SumAccum,
+        PosVelBatchFn
+    >(
+        wid,
+        wgen,
+        world.registry_ref(),
+        world.catalog_ref(),
+        &mut plan_pv,
+        &batch_pair,
+        acc_pv_batch,
+        &mut counters,
+    ) {
+        ok() => {}
+        err(_) => {
+            report_err(seed, op_idx, "exec_batches_read_read<Pos, Vel> failed");
+            return false;
+        }
+    }
+    if (!batch_pair.matches(&row_pair)) {
+        report_err(
+            seed,
+            op_idx,
+            "exec_batches_read_read<Pos, Vel> diverged from exec_read_read"
+        );
+        return false;
+    }
+
+    return true;
+}
+
+fn verify_full_state(world: &mut World, oracle: &Oracle, seed: u64, op_idx: usize): bool {
+    if (world.entity_count() != oracle.live_count) {
+        match stdio::eprintln(
+            $"DIFFERENTIAL FAIL seed={seed} op={op_idx}: entity_count world={world.entity_count()} oracle={oracle.live_count}"
+        ) {
+            ok() => {}
+            err(_) => {
+                // Best-effort stderr diagnostic; caller already returns false.
+            }
+        }
+        return false;
+    }
+
+    var it = oracle.entities.values();
+    while let oe = it.next() {
+        let e = oe.entity;
+        if (world.alive(e) != oe.alive) {
+            report_err(seed, op_idx, "alive mismatch against oracle");
+            return false;
+        }
+        if (!oe.alive) {
+            if (world.location_of(e) != null) {
+                report_err(seed, op_idx, "destroyed entity still has location_of");
+                return false;
+            }
+            continue;
+        }
+
+        if let loc = world.location_of(e) {
+            if let arch = world.catalog_ref().get(loc.archetype_id) {
+                let bid = loc.block_id as usize;
+                let row = loc.row as usize;
+                if (bid >= arch.blocks.len()) {
+                    report_err(seed, op_idx, "location_of block_id out of bounds");
+                    return false;
+                }
+                let ents = arch.blocks[bid].entities_slice();
+                if (row >= ents.len()) {
+                    report_err(seed, op_idx, "location_of row out of bounds");
+                    return false;
+                }
+                if (ents[row] != e) {
+                    report_err(seed, op_idx, "reverse location mismatch in block entities");
+                    return false;
+                }
+            } else {
+                report_err(seed, op_idx, "location_of archetype_id missing from catalog");
+                return false;
+            }
+        } else {
+            report_err(seed, op_idx, "live entity missing location_of");
+            return false;
+        }
+
+        if (world.has<Pos>(e) != oe.has_pos) {
+            report_err(seed, op_idx, "has<Pos> mismatch");
+            return false;
+        }
+        if (oe.has_pos) {
+            let ex = oe.pos.x;
+            let ey = oe.pos.y;
+            match world.read(
+                e,
+                fn(p: &Pos): bool {
+                    return p.x == ex && p.y == ey;
+                }
+            ) {
+                ok(m) => {
+                    if (!m) {
+                        report_err(seed, op_idx, "Pos value mismatch");
+                        return false;
+                    }
+                }
+                err(_) => {
+                    report_err(seed, op_idx, "read<Pos> failed on live entity");
+                    return false;
+                }
+            }
+        }
+
+        if (world.has<Vel>(e) != oe.has_vel) {
+            report_err(seed, op_idx, "has<Vel> mismatch");
+            return false;
+        }
+        if (oe.has_vel) {
+            let edx = oe.vel.dx;
+            let edy = oe.vel.dy;
+            match world.read(
+                e,
+                fn(v: &Vel): bool {
+                    return v.dx == edx && v.dy == edy;
+                }
+            ) {
+                ok(m) => {
+                    if (!m) {
+                        report_err(seed, op_idx, "Vel value mismatch");
+                        return false;
+                    }
+                }
+                err(_) => {
+                    report_err(seed, op_idx, "read<Vel> failed on live entity");
+                    return false;
+                }
+            }
+        }
+
+        if (world.has<Hp>(e) != oe.has_hp) {
+            report_err(seed, op_idx, "has<Hp> mismatch");
+            return false;
+        }
+        if (oe.has_hp) {
+            let ehp = oe.hp.value;
+            match world.read(
+                e,
+                fn(h: &Hp): bool {
+                    return h.value == ehp;
+                }
+            ) {
+                ok(m) => {
+                    if (!m) {
+                        report_err(seed, op_idx, "Hp value mismatch");
+                        return false;
+                    }
+                }
+                err(_) => {
+                    report_err(seed, op_idx, "read<Hp> failed on live entity");
+                    return false;
+                }
+            }
+        }
+
+        if (world.has<TagA>(e) != oe.has_tag_a) {
+            report_err(seed, op_idx, "has<TagA> mismatch");
+            return false;
+        }
+        if (world.has<TagB>(e) != oe.has_tag_b) {
+            report_err(seed, op_idx, "has<TagB> mismatch");
+            return false;
+        }
+
+        if (world.has<Tracked>(e) != oe.has_tracked) {
+            report_err(seed, op_idx, "has<Tracked> mismatch");
+            return false;
+        }
+        if (oe.has_tracked) {
+            let etid = oe.tracked_id;
+            match world.read(
+                e,
+                fn(t: &Tracked): bool {
+                    return t.id == etid;
+                }
+            ) {
+                ok(m) => {
+                    if (!m) {
+                        report_err(seed, op_idx, "Tracked value mismatch");
+                        return false;
+                    }
+                }
+                err(_) => {
+                    report_err(seed, op_idx, "read<Tracked> failed on live entity");
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (!verify_queries(world, oracle, seed, op_idx)) {
+        return false;
+    }
+    return oracle.check_drop_balance(seed, op_idx);
+}
+
+fn check_flush_report(
+    report: &FlushReport,
+    exp_applied: u64,
+    exp_rejected: u64,
+    seed: u64,
+    op_idx: usize,
+): bool {
+    if (report.failed_at_ordinal != null) {
+        report_err(seed, op_idx, "flush_commands hit fatal error");
+        return false;
+    }
+    if (report.applied != exp_applied || report.rejected != exp_rejected) {
+        match stdio::eprintln(
+            $"DIFFERENTIAL FAIL seed={seed} op={op_idx}: flush report applied={report.applied}/{exp_applied} rejected={report.rejected}/{exp_rejected}"
+        ) {
+            ok() => {}
+            err(_) => {
+                // Best-effort stderr diagnostic; caller already returns false.
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+fn flush_and_verify(
+    world: &mut World,
+    cmds: &mut Commands,
+    oracle: &mut Oracle,
+    seed: u64,
+    op_idx: usize,
+): bool {
+    var exp_applied: u64 = 0;
+    var exp_rejected: u64 = 0;
+    var i: usize = 0;
+    while (i < oracle.pending.len()) {
+        let cmd = oracle.pending[i];
+        if (oracle.apply_pending_cmd(cmd)) {
+            exp_applied += 1;
+        } else {
+            exp_rejected += 1;
+        }
+        i += 1;
+    }
+    oracle.pending.clear();
+    oracle.tracked_queued = 0;
+
+    let report = match world.flush_commands(cmds) {
+        ok(r) => move r,
+        err(_) => {
+            report_err(seed, op_idx, "flush_commands returned err");
+            return false;
+        }
+    };
+    return check_flush_report(&report, exp_applied, exp_rejected, seed, op_idx);
+}
+
+fn run_seed(seed: u64, num_ops: usize, forced_cap_one: bool): bool {
+    var rng = Rng.new(seed ^ if (forced_cap_one) { 0xCAFEBABE11223344 } else { 0 });
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    var oracle = Oracle.new(drops.clone());
+
+    var foreign_world = World.create();
+    let foreign_e = match foreign_world.create_empty() {
+        ok(e) => e,
+        err(_) => {
+            report_err(seed, 0, "failed to create foreign entity");
+            return false;
+        }
+    };
+
+    var total_tracked_created: usize = 0;
+    {
+        var world = if (forced_cap_one) {
+            World.with_forced_block_capacity(1)
+        } else {
+            World.create()
+        };
+        var cmds = world.new_commands();
+
+        var op: usize = 0;
+        while (op < num_ops) {
+            let action = rng.next_usize(100);
+
+            if (action < 8) {
+                // create_empty
+                let e = match world.create_empty() {
+                    ok(ent) => ent,
+                    err(_) => {
+                        report_err(seed, op, "create_empty failed");
+                        return false;
+                    }
+                };
+                let lid = oracle.next_logical_id;
+                oracle.next_logical_id += 1;
+                oracle.insert_live(OracleEntity.empty(lid, e));
+            } else if (action < 16) {
+                // create_one
+                let variant = rng.next_usize(4);
+                let lid = oracle.next_logical_id;
+                oracle.next_logical_id += 1;
+                if (variant == 0) {
+                    let p = Pos { x: rng.next_i32(), y: rng.next_i32() };
+                    let e = match world.create_one(p) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_one<Pos> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_pos = true;
+                    oe.pos = p;
+                    oracle.insert_live(oe);
+                } else if (variant == 1) {
+                    let v = Vel { dx: rng.next_i32(), dy: rng.next_i32() };
+                    let e = match world.create_one(v) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_one<Vel> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_vel = true;
+                    oe.vel = v;
+                    oracle.insert_live(oe);
+                } else if (variant == 2) {
+                    let h = Hp { value: rng.next_i32() };
+                    let e = match world.create_one(h) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_one<Hp> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_hp = true;
+                    oe.hp = h;
+                    oracle.insert_live(oe);
+                } else {
+                    let tid = rng.next_i32();
+                    let tr = oracle.new_tracked(tid);
+                    let e = match world.create_one(move tr) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_one<Tracked> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_tracked = true;
+                    oe.tracked_id = tid;
+                    oracle.insert_live(oe);
+                }
+            } else if (action < 24) {
+                // create_pair
+                let variant = rng.next_usize(4);
+                let lid = oracle.next_logical_id;
+                oracle.next_logical_id += 1;
+                if (variant == 0) {
+                    let p = Pos { x: rng.next_i32(), y: rng.next_i32() };
+                    let v = Vel { dx: rng.next_i32(), dy: rng.next_i32() };
+                    let e = match world.create_pair(p, v) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_pair<Pos, Vel> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_pos = true;
+                    oe.pos = p;
+                    oe.has_vel = true;
+                    oe.vel = v;
+                    oracle.insert_live(oe);
+                } else if (variant == 1) {
+                    let p = Pos { x: rng.next_i32(), y: rng.next_i32() };
+                    let h = Hp { value: rng.next_i32() };
+                    let e = match world.create_pair(p, h) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_pair<Pos, Hp> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_pos = true;
+                    oe.pos = p;
+                    oe.has_hp = true;
+                    oe.hp = h;
+                    oracle.insert_live(oe);
+                } else if (variant == 2) {
+                    let p = Pos { x: rng.next_i32(), y: rng.next_i32() };
+                    let tid = rng.next_i32();
+                    let tr = oracle.new_tracked(tid);
+                    let e = match world.create_pair(p, move tr) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_pair<Pos, Tracked> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_pos = true;
+                    oe.pos = p;
+                    oe.has_tracked = true;
+                    oe.tracked_id = tid;
+                    oracle.insert_live(oe);
+                } else {
+                    let v = Vel { dx: rng.next_i32(), dy: rng.next_i32() };
+                    let h = Hp { value: rng.next_i32() };
+                    let e = match world.create_pair(v, h) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_pair<Vel, Hp> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_vel = true;
+                    oe.vel = v;
+                    oe.has_hp = true;
+                    oe.hp = h;
+                    oracle.insert_live(oe);
+                }
+            } else if (action < 29) {
+                // create_triple
+                let lid = oracle.next_logical_id;
+                oracle.next_logical_id += 1;
+                let p = Pos { x: rng.next_i32(), y: rng.next_i32() };
+                let v = Vel { dx: rng.next_i32(), dy: rng.next_i32() };
+                if (rng.next_usize(2) == 0) {
+                    let h = Hp { value: rng.next_i32() };
+                    let e = match world.create_triple(p, v, h) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_triple<Pos, Vel, Hp> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_pos = true;
+                    oe.pos = p;
+                    oe.has_vel = true;
+                    oe.vel = v;
+                    oe.has_hp = true;
+                    oe.hp = h;
+                    oracle.insert_live(oe);
+                } else {
+                    let tid = rng.next_i32();
+                    let tr = oracle.new_tracked(tid);
+                    let e = match world.create_triple(p, v, move tr) {
+                        ok(ent) => ent,
+                        err(_) => {
+                            report_err(seed, op, "create_triple<Pos, Vel, Tracked> failed");
+                            return false;
+                        }
+                    };
+                    var oe = OracleEntity.empty(lid, e);
+                    oe.has_pos = true;
+                    oe.pos = p;
+                    oe.has_vel = true;
+                    oe.vel = v;
+                    oe.has_tracked = true;
+                    oe.tracked_id = tid;
+                    oracle.insert_live(oe);
+                }
+            } else if (action < 33) {
+                // create_quad
+                let lid = oracle.next_logical_id;
+                oracle.next_logical_id += 1;
+                let p = Pos { x: rng.next_i32(), y: rng.next_i32() };
+                let v = Vel { dx: rng.next_i32(), dy: rng.next_i32() };
+                let h = Hp { value: rng.next_i32() };
+                let tid = rng.next_i32();
+                let tr = oracle.new_tracked(tid);
+                let e = match world.create_quad(p, v, h, move tr) {
+                    ok(ent) => ent,
+                    err(_) => {
+                        report_err(seed, op, "create_quad failed");
+                        return false;
+                    }
+                };
+                var oe = OracleEntity.empty(lid, e);
+                oe.has_pos = true;
+                oe.pos = p;
+                oe.has_vel = true;
+                oe.vel = v;
+                oe.has_hp = true;
+                oe.hp = h;
+                oe.has_tracked = true;
+                oe.tracked_id = tid;
+                oracle.insert_live(oe);
+            } else if (action < 47) {
+                // direct add (only when no pending commands on the world to keep direct oracle exact)
+                if (!oracle.pending.is_empty()) {
+                    if (!flush_and_verify(&mut world, &mut cmds, &mut oracle, seed, op)) {
+                        return false;
+                    }
+                }
+                if let lid = oracle.pick_target_id(&mut rng) {
+                    if let oe = oracle.entities.get_mut(&lid) {
+                        let e = oe.entity;
+                        let variant = rng.next_usize(4);
+                        if (variant == 0) {
+                            let p = Pos { x: rng.next_i32(), y: rng.next_i32() };
+                            let res = world.add(e, p);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(
+                                        seed,
+                                        op,
+                                        "add<Pos> on dead entity did not fail invalid_entity"
+                                    );
+                                    return false;
+                                }
+                            } else if (oe.has_pos) {
+                                if (!is_err(res, EcsError.component_duplicate)) {
+                                    report_err(
+                                        seed,
+                                        op,
+                                        "duplicate add<Pos> did not fail component_duplicate"
+                                    );
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_pos = true;
+                                        oe.pos = p;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "add<Pos> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else if (variant == 1) {
+                            let v = Vel { dx: rng.next_i32(), dy: rng.next_i32() };
+                            let res = world.add(e, v);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(
+                                        seed,
+                                        op,
+                                        "add<Vel> on dead entity did not fail invalid_entity"
+                                    );
+                                    return false;
+                                }
+                            } else if (oe.has_vel) {
+                                if (!is_err(res, EcsError.component_duplicate)) {
+                                    report_err(
+                                        seed,
+                                        op,
+                                        "duplicate add<Vel> did not fail component_duplicate"
+                                    );
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_vel = true;
+                                        oe.vel = v;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "add<Vel> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else if (variant == 2) {
+                            let h = Hp { value: rng.next_i32() };
+                            let res = world.add(e, h);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(
+                                        seed,
+                                        op,
+                                        "add<Hp> on dead entity did not fail invalid_entity"
+                                    );
+                                    return false;
+                                }
+                            } else if (oe.has_hp) {
+                                if (!is_err(res, EcsError.component_duplicate)) {
+                                    report_err(
+                                        seed,
+                                        op,
+                                        "duplicate add<Hp> did not fail component_duplicate"
+                                    );
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_hp = true;
+                                        oe.hp = h;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "add<Hp> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else {
+                            let tid = rng.next_i32();
+                            oracle.tracked_created += 1;
+                            let tr = Tracked { id: tid, drops: oracle.drops.clone() };
+                            let res = world.add(e, move tr);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(
+                                        seed,
+                                        op,
+                                        "add<Tracked> on dead entity did not fail invalid_entity"
+                                    );
+                                    return false;
+                                }
+                            } else if (oe.has_tracked) {
+                                if (!is_err(res, EcsError.component_duplicate)) {
+                                    report_err(
+                                        seed,
+                                        op,
+                                        "duplicate add<Tracked> did not fail component_duplicate"
+                                    );
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_tracked = true;
+                                        oe.tracked_id = tid;
+                                        oracle.tracked_live += 1;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "add<Tracked> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (action < 56) {
+                // direct add_tag
+                if (!oracle.pending.is_empty()) {
+                    if (!flush_and_verify(&mut world, &mut cmds, &mut oracle, seed, op)) {
+                        return false;
+                    }
+                }
+                if let lid = oracle.pick_target_id(&mut rng) {
+                    if let oe = oracle.entities.get_mut(&lid) {
+                        let e = oe.entity;
+                        if (rng.next_usize(2) == 0) {
+                            let res = world.add_tag<TagA>(e);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "add_tag<TagA> on dead failed");
+                                    return false;
+                                }
+                            } else if (oe.has_tag_a) {
+                                if (!is_err(res, EcsError.component_duplicate)) {
+                                    report_err(seed, op, "duplicate add_tag<TagA> failed");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_tag_a = true;
+                                    }
+                                    err(_) => {
+                                        report_err(
+                                            seed,
+                                            op,
+                                            "add_tag<TagA> failed unexpectedly"
+                                        );
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else {
+                            let res = world.add_tag<TagB>(e);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "add_tag<TagB> on dead failed");
+                                    return false;
+                                }
+                            } else if (oe.has_tag_b) {
+                                if (!is_err(res, EcsError.component_duplicate)) {
+                                    report_err(seed, op, "duplicate add_tag<TagB> failed");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_tag_b = true;
+                                    }
+                                    err(_) => {
+                                        report_err(
+                                            seed,
+                                            op,
+                                            "add_tag<TagB> failed unexpectedly"
+                                        );
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (action < 66) {
+                // direct replace
+                if (!oracle.pending.is_empty()) {
+                    if (!flush_and_verify(&mut world, &mut cmds, &mut oracle, seed, op)) {
+                        return false;
+                    }
+                }
+                if let lid = oracle.pick_target_id(&mut rng) {
+                    if let oe = oracle.entities.get_mut(&lid) {
+                        let e = oe.entity;
+                        let variant = rng.next_usize(4);
+                        if (variant == 0) {
+                            let p = Pos { x: rng.next_i32(), y: rng.next_i32() };
+                            let res = world.replace(e, p);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "replace<Pos> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_pos) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "replace<Pos> absent did not fail");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.pos = p;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "replace<Pos> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else if (variant == 1) {
+                            let v = Vel { dx: rng.next_i32(), dy: rng.next_i32() };
+                            let res = world.replace(e, v);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "replace<Vel> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_vel) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "replace<Vel> absent did not fail");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.vel = v;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "replace<Vel> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else if (variant == 2) {
+                            let h = Hp { value: rng.next_i32() };
+                            let res = world.replace(e, h);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "replace<Hp> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_hp) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "replace<Hp> absent did not fail");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.hp = h;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "replace<Hp> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else {
+                            let tid = rng.next_i32();
+                            oracle.tracked_created += 1;
+                            let tr = Tracked { id: tid, drops: oracle.drops.clone() };
+                            let res = world.replace(e, move tr);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "replace<Tracked> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_tracked) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "replace<Tracked> absent did not fail");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.tracked_id = tid;
+                                    }
+                                    err(_) => {
+                                        report_err(
+                                            seed,
+                                            op,
+                                            "replace<Tracked> failed unexpectedly"
+                                        );
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (action < 76) {
+                // direct remove
+                if (!oracle.pending.is_empty()) {
+                    if (!flush_and_verify(&mut world, &mut cmds, &mut oracle, seed, op)) {
+                        return false;
+                    }
+                }
+                if let lid = oracle.pick_target_id(&mut rng) {
+                    if let oe = oracle.entities.get_mut(&lid) {
+                        let e = oe.entity;
+                        let variant = rng.next_usize(6);
+                        if (variant == 0) {
+                            let res = world.remove<Pos>(e);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "remove<Pos> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_pos) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "remove<Pos> absent failed");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_pos = false;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "remove<Pos> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else if (variant == 1) {
+                            let res = world.remove<Vel>(e);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "remove<Vel> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_vel) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "remove<Vel> absent failed");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_vel = false;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "remove<Vel> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else if (variant == 2) {
+                            let res = world.remove<Hp>(e);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "remove<Hp> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_hp) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "remove<Hp> absent failed");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_hp = false;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "remove<Hp> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else if (variant == 3) {
+                            let res = world.remove<TagA>(e);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "remove<TagA> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_tag_a) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "remove<TagA> absent failed");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_tag_a = false;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "remove<TagA> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else if (variant == 4) {
+                            let res = world.remove<TagB>(e);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "remove<TagB> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_tag_b) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "remove<TagB> absent failed");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_tag_b = false;
+                                    }
+                                    err(_) => {
+                                        report_err(seed, op, "remove<TagB> failed unexpectedly");
+                                        return false;
+                                    }
+                                }
+                            }
+                        } else {
+                            let res = world.remove<Tracked>(e);
+                            if (!oe.alive) {
+                                if (!is_err(res, EcsError.invalid_entity)) {
+                                    report_err(seed, op, "remove<Tracked> on dead failed");
+                                    return false;
+                                }
+                            } else if (!oe.has_tracked) {
+                                if (!is_err(res, EcsError.component_absent)) {
+                                    report_err(seed, op, "remove<Tracked> absent failed");
+                                    return false;
+                                }
+                            } else {
+                                match res {
+                                    ok() => {
+                                        oe.has_tracked = false;
+                                        oracle.tracked_live -= 1;
+                                    }
+                                    err(_) => {
+                                        report_err(
+                                            seed,
+                                            op,
+                                            "remove<Tracked> failed unexpectedly"
+                                        );
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (action < 84) {
+                // direct destroy
+                if (!oracle.pending.is_empty()) {
+                    if (!flush_and_verify(&mut world, &mut cmds, &mut oracle, seed, op)) {
+                        return false;
+                    }
+                }
+                if let lid = oracle.pick_target_id(&mut rng) {
+                    var destroyed_ok = false;
+                    if let oe = oracle.entities.get_mut(&lid) {
+                        let res = world.destroy(oe.entity);
+                        if (!oe.alive) {
+                            if (!is_err(res, EcsError.invalid_entity)) {
+                                report_err(
+                                    seed,
+                                    op,
+                                    "destroy on dead entity did not fail invalid_entity"
+                                );
+                                return false;
+                            }
+                        } else {
+                            match res {
+                                ok() => {
+                                    let had_tracked = oe.has_tracked;
+                                    oe.alive = false;
+                                    oe.has_pos = false;
+                                    oe.has_vel = false;
+                                    oe.has_hp = false;
+                                    oe.has_tag_a = false;
+                                    oe.has_tag_b = false;
+                                    oe.has_tracked = false;
+                                    oracle.live_count -= 1;
+                                    if (had_tracked) {
+                                        oracle.tracked_live -= 1;
+                                    }
+                                    destroyed_ok = true;
+                                }
+                                err(_) => {
+                                    report_err(seed, op, "destroy failed unexpectedly");
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    if (destroyed_ok) {
+                        oracle.remove_live_id(lid);
+                    }
+                }
+            } else if (action < 95) {
+                // Queue deferred command (including stale/duplicate/absent/wrong-world)
+                let sub = rng.next_usize(18);
+                if (sub == 17) {
+                    // Direct wrong-world checks on World ops
+                    if (world.alive(foreign_e)) {
+                        report_err(seed, op, "world.alive(foreign_e) returned true");
+                        return false;
+                    }
+                    let tr_direct = oracle.new_tracked(rng.next_i32());
+                    if (!is_err(
+                        world.add<Tracked>(foreign_e, move tr_direct),
+                        EcsError.wrong_world,
+                    )) {
+                        report_err(seed, op, "world.add(foreign_e) did not fail wrong_world");
+                        return false;
+                    }
+                    if (!is_err(world.destroy(foreign_e), EcsError.wrong_world)) {
+                        report_err(
+                            seed,
+                            op,
+                            "world.destroy(foreign_e) did not fail wrong_world"
+                        );
+                        return false;
+                    }
+                    // Wrong-world command check: enqueue rejected immediately & drops payload
+                    let tr = oracle.new_tracked(rng.next_i32());
+                    match cmds.add<Tracked>(foreign_e, move tr) {
+                        ok() => {
+                            report_err(seed, op, "cmds.add with foreign entity succeeded");
+                            return false;
+                        }
+                        err(e) => {
+                            if (e != EcsError.wrong_world) {
+                                report_err(
+                                    seed,
+                                    op,
+                                    "cmds.add wrong_world returned unexpected error"
+                                );
+                                return false;
+                            }
+                        }
+                    }
+                    // Also test flushing foreign Commands buffer onto world
+                    var fcmds = foreign_world.new_commands();
+                    let tr2 = oracle.new_tracked(rng.next_i32());
+                    match fcmds.add<Tracked>(foreign_e, move tr2) {
+                        ok() => {}
+                        err(_) => {
+                            report_err(seed, op, "foreign_world cmds.add failed");
+                            return false;
+                        }
+                    }
+                    match world.flush_commands(&mut fcmds) {
+                        ok(r) => {
+                            if (r.applied != 0 || r.rejected != 1) {
+                                report_err(seed, op, "flush foreign cmds counts wrong");
+                                return false;
+                            }
+                            if (
+                                r.samples.len() != 1 ||
+                                    r.samples[0].kind != CommandRejectKind.wrong_world
+                            ) {
+                                report_err(seed, op, "flush foreign cmds reject kind wrong");
+                                return false;
+                            }
+                        }
+                        err(_) => {
+                            report_err(seed, op, "flush foreign cmds returned err");
+                            return false;
+                        }
+                    }
+                } else if let lid = oracle.pick_target_id(&mut rng) {
+                    var target_e: Entity = foreign_e;
+                    if let oe = oracle.entities.get(&lid) {
+                        target_e = oe.entity;
+                    }
+                    let v0 = rng.next_i32();
+                    let v1 = rng.next_i32();
+                    var ok_enqueue = true;
+                    var pkind = PendingKind.destroy;
+                    if (sub == 0) {
+                        pkind = PendingKind.add_pos;
+                        match cmds.add(target_e, Pos { x: v0, y: v1 }) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 1) {
+                        pkind = PendingKind.add_vel;
+                        match cmds.add(target_e, Vel { dx: v0, dy: v1 }) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 2) {
+                        pkind = PendingKind.add_hp;
+                        match cmds.add(target_e, Hp { value: v0 }) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 3) {
+                        pkind = PendingKind.add_tracked;
+                        let tr = oracle.new_tracked(v0);
+                        match cmds.add(target_e, move tr) {
+                            ok() => {
+                                oracle.tracked_queued += 1;
+                            }
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 4) {
+                        pkind = PendingKind.add_tag_a;
+                        match cmds.add_tag<TagA>(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 5) {
+                        pkind = PendingKind.add_tag_b;
+                        match cmds.add_tag<TagB>(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 6) {
+                        pkind = PendingKind.replace_pos;
+                        match cmds.replace(target_e, Pos { x: v0, y: v1 }) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 7) {
+                        pkind = PendingKind.replace_vel;
+                        match cmds.replace(target_e, Vel { dx: v0, dy: v1 }) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 8) {
+                        pkind = PendingKind.replace_hp;
+                        match cmds.replace(target_e, Hp { value: v0 }) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 9) {
+                        pkind = PendingKind.replace_tracked;
+                        let tr = oracle.new_tracked(v0);
+                        match cmds.replace(target_e, move tr) {
+                            ok() => {
+                                oracle.tracked_queued += 1;
+                            }
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 10) {
+                        pkind = PendingKind.remove_pos;
+                        match cmds.remove<Pos>(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 11) {
+                        pkind = PendingKind.remove_vel;
+                        match cmds.remove<Vel>(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 12) {
+                        pkind = PendingKind.remove_hp;
+                        match cmds.remove<Hp>(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 13) {
+                        pkind = PendingKind.remove_tag_a;
+                        match cmds.remove<TagA>(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 14) {
+                        pkind = PendingKind.remove_tag_b;
+                        match cmds.remove<TagB>(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else if (sub == 15) {
+                        pkind = PendingKind.remove_tracked;
+                        match cmds.remove<Tracked>(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    } else {
+                        pkind = PendingKind.destroy;
+                        match cmds.destroy(target_e) {
+                            ok() => {}
+                            // Enqueue failure is checked immediately below via ok_enqueue.
+                            err(_) => {
+                                ok_enqueue = false;
+                            }
+                        }
+                    }
+                    if (!ok_enqueue) {
+                        report_err(seed, op, "command enqueue failed unexpectedly");
+                        return false;
+                    }
+                    oracle.pending.push(
+                        PendingCmd { logical_id: lid, kind: pkind, v0: v0, v1: v1 }
+                    );
+                }
+            } else {
+                // flush_commands
+                if (!flush_and_verify(&mut world, &mut cmds, &mut oracle, seed, op)) {
+                    return false;
+                }
+            }
+
+            if ((op + 1) % QUERY_CHECK_INTERVAL == 0) {
+                if (!oracle.pending.is_empty()) {
+                    if (!flush_and_verify(&mut world, &mut cmds, &mut oracle, seed, op)) {
+                        return false;
+                    }
+                }
+                if (!verify_full_state(&mut world, &oracle, seed, op)) {
+                    return false;
+                }
+            }
+
+            op += 1;
+        }
+
+        if (!oracle.pending.is_empty()) {
+            if (!flush_and_verify(&mut world, &mut cmds, &mut oracle, seed, num_ops)) {
+                return false;
+            }
+        }
+        if (!verify_full_state(&mut world, &oracle, seed, num_ops)) {
+            return false;
+        }
+        total_tracked_created = oracle.tracked_created;
+    }
+
+    // World & Commands dropped: every tracked creation must have dropped exactly once.
+    let final_drops = drops.get().get();
+    if (final_drops != total_tracked_created) {
+        match stdio::eprintln(
+            $"DIFFERENTIAL FAIL seed={seed} op={num_ops}: post-drop created={total_tracked_created} dropped={final_drops}"
+        ) {
+            ok() => {}
+            err(_) => {
+                // Best-effort stderr diagnostic; caller already returns false.
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+// 70 distinct tag types (IDs 0..69, verifying component IDs > 64 work in signatures & queries)
+struct Tag00 {}
+struct Tag01 {}
+struct Tag02 {}
+struct Tag03 {}
+struct Tag04 {}
+struct Tag05 {}
+struct Tag06 {}
+struct Tag07 {}
+struct Tag08 {}
+struct Tag09 {}
+struct Tag10 {}
+struct Tag11 {}
+struct Tag12 {}
+struct Tag13 {}
+struct Tag14 {}
+struct Tag15 {}
+struct Tag16 {}
+struct Tag17 {}
+struct Tag18 {}
+struct Tag19 {}
+struct Tag20 {}
+struct Tag21 {}
+struct Tag22 {}
+struct Tag23 {}
+struct Tag24 {}
+struct Tag25 {}
+struct Tag26 {}
+struct Tag27 {}
+struct Tag28 {}
+struct Tag29 {}
+struct Tag30 {}
+struct Tag31 {}
+struct Tag32 {}
+struct Tag33 {}
+struct Tag34 {}
+struct Tag35 {}
+struct Tag36 {}
+struct Tag37 {}
+struct Tag38 {}
+struct Tag39 {}
+struct Tag40 {}
+struct Tag41 {}
+struct Tag42 {}
+struct Tag43 {}
+struct Tag44 {}
+struct Tag45 {}
+struct Tag46 {}
+struct Tag47 {}
+struct Tag48 {}
+struct Tag49 {}
+struct Tag50 {}
+struct Tag51 {}
+struct Tag52 {}
+struct Tag53 {}
+struct Tag54 {}
+struct Tag55 {}
+struct Tag56 {}
+struct Tag57 {}
+struct Tag58 {}
+struct Tag59 {}
+struct Tag60 {}
+struct Tag61 {}
+struct Tag62 {}
+struct Tag63 {}
+struct Tag64 {}
+struct Tag65 {}
+struct Tag66 {}
+struct Tag67 {}
+struct Tag68 {}
+struct Tag69 {}
+
+fn reg_tag<T: Owned>(w: &mut World): u32 {
+    match w.register_tag<T>() {
+        ok(id) => {
+            return id.raw;
+        }
+        err(_) => {
+            return 0xFFFFFFFF;
+        }
+    }
+}
+
+fn add_t<T: Owned>(w: &mut World, e: Entity): bool {
+    match w.add_tag<T>(e) {
+        ok() => {
+            return true;
+        }
+        err(_) => {
+            return false;
+        }
+    }
+}
+
+fn test_high_component_count(): bool {
+    var w = World.create();
+    // Register 70 distinct tag types -> IDs 0..69 (IDs 65..69 strictly > 64)
+    if (reg_tag<Tag00>(&mut w) != 0) {
+        report_section_err("high_comp", "Tag00 id != 0");
+        return false;
+    }
+    let _r01 = reg_tag<Tag01>(&mut w);
+    let _r02 = reg_tag<Tag02>(&mut w);
+    let _r03 = reg_tag<Tag03>(&mut w);
+    let _r04 = reg_tag<Tag04>(&mut w);
+    let _r05 = reg_tag<Tag05>(&mut w);
+    let _r06 = reg_tag<Tag06>(&mut w);
+    let _r07 = reg_tag<Tag07>(&mut w);
+    let _r08 = reg_tag<Tag08>(&mut w);
+    let _r09 = reg_tag<Tag09>(&mut w);
+    let _r10 = reg_tag<Tag10>(&mut w);
+    let _r11 = reg_tag<Tag11>(&mut w);
+    let _r12 = reg_tag<Tag12>(&mut w);
+    let _r13 = reg_tag<Tag13>(&mut w);
+    let _r14 = reg_tag<Tag14>(&mut w);
+    let _r15 = reg_tag<Tag15>(&mut w);
+    let _r16 = reg_tag<Tag16>(&mut w);
+    let _r17 = reg_tag<Tag17>(&mut w);
+    let _r18 = reg_tag<Tag18>(&mut w);
+    let _r19 = reg_tag<Tag19>(&mut w);
+    let _r20 = reg_tag<Tag20>(&mut w);
+    let _r21 = reg_tag<Tag21>(&mut w);
+    let _r22 = reg_tag<Tag22>(&mut w);
+    let _r23 = reg_tag<Tag23>(&mut w);
+    let _r24 = reg_tag<Tag24>(&mut w);
+    let _r25 = reg_tag<Tag25>(&mut w);
+    let _r26 = reg_tag<Tag26>(&mut w);
+    let _r27 = reg_tag<Tag27>(&mut w);
+    let _r28 = reg_tag<Tag28>(&mut w);
+    let _r29 = reg_tag<Tag29>(&mut w);
+    let _r30 = reg_tag<Tag30>(&mut w);
+    let _r31 = reg_tag<Tag31>(&mut w);
+    let _r32 = reg_tag<Tag32>(&mut w);
+    let _r33 = reg_tag<Tag33>(&mut w);
+    let _r34 = reg_tag<Tag34>(&mut w);
+    let _r35 = reg_tag<Tag35>(&mut w);
+    let _r36 = reg_tag<Tag36>(&mut w);
+    let _r37 = reg_tag<Tag37>(&mut w);
+    let _r38 = reg_tag<Tag38>(&mut w);
+    let _r39 = reg_tag<Tag39>(&mut w);
+    let _r40 = reg_tag<Tag40>(&mut w);
+    let _r41 = reg_tag<Tag41>(&mut w);
+    let _r42 = reg_tag<Tag42>(&mut w);
+    let _r43 = reg_tag<Tag43>(&mut w);
+    let _r44 = reg_tag<Tag44>(&mut w);
+    let _r45 = reg_tag<Tag45>(&mut w);
+    let _r46 = reg_tag<Tag46>(&mut w);
+    let _r47 = reg_tag<Tag47>(&mut w);
+    let _r48 = reg_tag<Tag48>(&mut w);
+    let _r49 = reg_tag<Tag49>(&mut w);
+    let _r50 = reg_tag<Tag50>(&mut w);
+    let _r51 = reg_tag<Tag51>(&mut w);
+    let _r52 = reg_tag<Tag52>(&mut w);
+    let _r53 = reg_tag<Tag53>(&mut w);
+    let _r54 = reg_tag<Tag54>(&mut w);
+    let _r55 = reg_tag<Tag55>(&mut w);
+    let _r56 = reg_tag<Tag56>(&mut w);
+    let _r57 = reg_tag<Tag57>(&mut w);
+    let _r58 = reg_tag<Tag58>(&mut w);
+    let _r59 = reg_tag<Tag59>(&mut w);
+    let _r60 = reg_tag<Tag60>(&mut w);
+    let _r61 = reg_tag<Tag61>(&mut w);
+    let _r62 = reg_tag<Tag62>(&mut w);
+    let _r63 = reg_tag<Tag63>(&mut w);
+    let _r64 = reg_tag<Tag64>(&mut w);
+    let id65 = reg_tag<Tag65>(&mut w);
+    let id66 = reg_tag<Tag66>(&mut w);
+    let id67 = reg_tag<Tag67>(&mut w);
+    let id68 = reg_tag<Tag68>(&mut w);
+    let id69 = reg_tag<Tag69>(&mut w);
+
+    if (id65 != 65 || id66 != 66 || id67 != 67 || id68 != 68 || id69 != 69) {
+        report_section_err("high_comp", "expected component IDs 65..69");
+        return false;
+    }
+
+    let pos_id = match w.register_component<Pos>() {
+        ok(id) => id.raw,
+        err(_) => {
+            report_section_err("high_comp", "register_component<Pos> failed");
+            return false;
+        }
+    };
+    if (pos_id != 70) {
+        report_section_err("high_comp", "expected Pos component id == 70");
+        return false;
+    }
+
+    let e_match = match w.create_one(Pos { x: 100, y: 1 }) {
+        ok(e) => e,
+        err(_) => {
+            report_section_err("high_comp", "create e_match failed");
+            return false;
+        }
+    };
+    let e_excluded = match w.create_one(Pos { x: 200, y: 2 }) {
+        ok(e) => e,
+        err(_) => {
+            report_section_err("high_comp", "create e_excluded failed");
+            return false;
+        }
+    };
+    let e_low_only = match w.create_one(Pos { x: 300, y: 3 }) {
+        ok(e) => e,
+        err(_) => {
+            report_section_err("high_comp", "create e_low_only failed");
+            return false;
+        }
+    };
+
+    if (
+        !add_t<Tag00>(&mut w, e_match) || !add_t<Tag65>(&mut w, e_match) ||
+            !add_t<Tag69>(&mut w, e_match)
+    ) {
+        report_section_err("high_comp", "adding high tags to e_match failed");
+        return false;
+    }
+    if (
+        !add_t<Tag00>(&mut w, e_excluded) || !add_t<Tag65>(&mut w, e_excluded) ||
+            !add_t<Tag68>(&mut w, e_excluded) || !add_t<Tag69>(&mut w, e_excluded)
+    ) {
+        report_section_err("high_comp", "adding high tags to e_excluded failed");
+        return false;
+    }
+    if (!add_t<Tag00>(&mut w, e_low_only) || !add_t<Tag01>(&mut w, e_low_only)) {
+        report_section_err("high_comp", "adding low tags to e_low_only failed");
+        return false;
+    }
+
+    if (
+        !w.has<Tag69>(e_match) || !w.has<Tag65>(e_match) || w.has<Tag68>(e_match) ||
+            w.has<Tag69>(e_low_only) || !w.has<Tag68>(e_excluded)
+    ) {
+        report_section_err("high_comp", "has<TagN> wrong for IDs > 64");
+        return false;
+    }
+
+    // Query: Pos with Tag65 + Tag69 and without Tag68 -> must match only e_match (x=100)
+    var counters = WorldCounters.new();
+    var plan = match prepare_read<Pos>(
+        w.world_id(),
+        w.generation(),
+        w.registry_mut()
+    ) {
+        ok(p) => move p,
+        err(_) => {
+            report_section_err("high_comp", "prepare_read<Pos> failed");
+            return false;
+        }
+    };
+    match add_require_tag<Tag65>(&mut plan, w.registry_mut()) {
+        ok() => {}
+        err(_) => {
+            report_section_err("high_comp", "add_require_tag<Tag65> failed");
+            return false;
+        }
+    }
+    match add_require_tag<Tag69>(&mut plan, w.registry_mut()) {
+        ok() => {}
+        err(_) => {
+            report_section_err("high_comp", "add_require_tag<Tag69> failed");
+            return false;
+        }
+    }
+    match add_exclude_tag<Tag68>(&mut plan, w.registry_mut()) {
+        ok() => {}
+        err(_) => {
+            report_section_err("high_comp", "add_exclude_tag<Tag68> failed");
+            return false;
+        }
+    }
+
+    var row_acc = SumAccum.new();
+    match exec_read<
+        Pos,
+        SumAccum,
+        PosRowFn
+    >(
+        w.world_id(),
+        w.generation(),
+        w.registry_ref(),
+        w.catalog_ref(),
+        &mut plan,
+        &row_acc,
+        acc_pos_x_row,
+        &mut counters,
+    ) {
+        ok() => {}
+        err(_) => {
+            report_section_err("high_comp", "exec_read failed");
+            return false;
+        }
+    }
+    if (row_acc.count.get() != 1 || row_acc.sum.get() != 100) {
+        report_section_err("high_comp", "high-component query returned wrong entities");
+        return false;
+    }
+
+    var batch_acc = SumAccum.new();
+    match exec_batches_read<
+        Pos,
+        SumAccum,
+        PosBatchFn
+    >(
+        w.world_id(),
+        w.generation(),
+        w.registry_ref(),
+        w.catalog_ref(),
+        &mut plan,
+        &batch_acc,
+        acc_pos_x_batch,
+        &mut counters,
+    ) {
+        ok() => {}
+        err(_) => {
+            report_section_err("high_comp", "exec_batches_read failed");
+            return false;
+        }
+    }
+    if (!batch_acc.matches(&row_acc)) {
+        report_section_err("high_comp", "high-component batch query diverged from row query");
+        return false;
+    }
+    return true;
+}
+
+fn test_generation_retirement(): bool {
+    var w = World.with_first_generation(FIRST_GEN_NEAR_MAX);
+    let e1 = match w.create_one(Pos { x: 1, y: 2 }) {
+        ok(e) => e,
+        err(_) => {
+            report_section_err("gen_retire", "create e1 failed");
+            return false;
+        }
+    };
+    match w.destroy(e1) {
+        ok() => {}
+        err(_) => {
+            report_section_err("gen_retire", "destroy e1 failed");
+            return false;
+        }
+    }
+    let e2 = match w.create_one(Pos { x: 3, y: 4 }) {
+        ok(e) => e,
+        err(_) => {
+            report_section_err("gen_retire", "create e2 failed");
+            return false;
+        }
+    };
+    match w.destroy(e2) {
+        ok() => {}
+        err(_) => {
+            report_section_err("gen_retire", "destroy e2 failed");
+            return false;
+        }
+    }
+
+    if (w.retired_entity_count() < 1) {
+        report_section_err("gen_retire", "expected retired_entity_count >= 1");
+        return false;
+    }
+    if (w.alive(e1) || w.alive(e2)) {
+        report_section_err("gen_retire", "retired stale handles reported alive");
+        return false;
+    }
+    if (!is_err(w.destroy(e1), EcsError.invalid_entity)) {
+        report_section_err("gen_retire", "destroy(e1) did not reject stale handle");
+        return false;
+    }
+    if (!is_err(w.destroy(e2), EcsError.invalid_entity)) {
+        report_section_err("gen_retire", "destroy(e2) did not reject retired handle");
+        return false;
+    }
+    let read_e1 = w.read(
+        e1,
+        fn(p: &Pos): i32 {
+            return p.x;
+        },
+    );
+    if (!is_err_i32(read_e1, EcsError.invalid_entity)) {
+        report_section_err("gen_retire", "read(e1) did not reject stale handle");
+        return false;
+    }
+    let e3 = match w.create_one(Pos { x: 5, y: 6 }) {
+        ok(e) => e,
+        err(_) => {
+            report_section_err("gen_retire", "create e3 failed");
+            return false;
+        }
+    };
+    if (!w.alive(e3) || w.entity_count() != 1) {
+        report_section_err("gen_retire", "fresh entity e3 not live after retirement");
+        return false;
+    }
+    if (w.alive(e1) || w.alive(e2)) {
+        report_section_err("gen_retire", "stale handles resurrected after e3 spawn");
+        return false;
+    }
+    return true;
+}
+
+fn test_world_drop_accounting(): bool {
+    let drops_a = Shared<Cell<usize>>.new(Cell.new(0));
+    let drops_b = Shared<Cell<usize>>.new(Cell.new(0));
+    var created_a: usize = 0;
+    var created_b: usize = 0;
+
+    {
+        var w = World.create();
+        // Archetype 1: (Tracked)
+        created_a += 1;
+        let _a1 = match w.create_one(Tracked { id: 1, drops: drops_a.clone() }) {
+            ok(e) => e,
+            err(_) => {
+                report_section_err("drop_acct", "arch 1 create failed");
+                return false;
+            }
+        };
+        // Archetype 2: (Tracked, Pos)
+        created_a += 1;
+        let _a2 = match w.create_pair(
+            Tracked { id: 2, drops: drops_a.clone() },
+            Pos { x: 10, y: 20 },
+        ) {
+            ok(e) => e,
+            err(_) => {
+                report_section_err("drop_acct", "arch 2 create failed");
+                return false;
+            }
+        };
+        // Archetype 3: (Tracked, Pos, ExtraTracked)
+        created_a += 1;
+        created_b += 1;
+        let _a3 = match w.create_triple(
+            Tracked { id: 3, drops: drops_a.clone() },
+            Pos { x: 30, y: 40 },
+            ExtraTracked { tag: 99, drops: drops_b.clone() },
+        ) {
+            ok(e) => e,
+            err(_) => {
+                report_section_err("drop_acct", "arch 3 create failed");
+                return false;
+            }
+        };
+        // Archetype 4: (Tracked, TagA)
+        created_a += 1;
+        let e4 = match w.create_one(Tracked { id: 4, drops: drops_a.clone() }) {
+            ok(e) => e,
+            err(_) => {
+                report_section_err("drop_acct", "arch 4 create failed");
+                return false;
+            }
+        };
+        if (!add_t<TagA>(&mut w, e4)) {
+            report_section_err("drop_acct", "arch 4 add TagA failed");
+            return false;
+        }
+        // Archetype 5: (ExtraTracked, Vel, Hp, TagB)
+        created_b += 1;
+        let e5 = match w.create_triple(
+            ExtraTracked { tag: 101, drops: drops_b.clone() },
+            Vel { dx: 1, dy: 2 },
+            Hp { value: 50 },
+        ) {
+            ok(e) => e,
+            err(_) => {
+                report_section_err("drop_acct", "arch 5 create failed");
+                return false;
+            }
+        };
+        if (!add_t<TagB>(&mut w, e5)) {
+            report_section_err("drop_acct", "arch 5 add TagB failed");
+            return false;
+        }
+
+        if (drops_a.get().get() != 0 || drops_b.get().get() != 0) {
+            report_section_err("drop_acct", "premature drop before clear");
+            return false;
+        }
+
+        w.clear();
+        if (drops_a.get().get() != created_a || drops_b.get().get() != created_b) {
+            report_section_err("drop_acct", "clear drop count mismatch");
+            return false;
+        }
+
+        // Populate again across multiple archetypes and let World drop at scope exit
+        created_a += 1;
+        let _b1 = match w.create_one(Tracked { id: 10, drops: drops_a.clone() }) {
+            ok(e) => e,
+            err(_) => {
+                report_section_err("drop_acct", "post-clear create b1 failed");
+                return false;
+            }
+        };
+        created_a += 1;
+        created_b += 1;
+        let _b2 = match w.create_pair(
+            Tracked { id: 11, drops: drops_a.clone() },
+            ExtraTracked { tag: 202, drops: drops_b.clone() },
+        ) {
+            ok(e) => e,
+            err(_) => {
+                report_section_err("drop_acct", "post-clear create b2 failed");
+                return false;
+            }
+        };
+        created_b += 1;
+        let _b3 = match w.create_pair(
+            ExtraTracked { tag: 203, drops: drops_b.clone() },
+            Hp { value: 77 },
+        ) {
+            ok(e) => e,
+            err(_) => {
+                report_section_err("drop_acct", "post-clear create b3 failed");
+                return false;
+            }
+        };
+    }
+
+    if (drops_a.get().get() != created_a || drops_b.get().get() != created_b) {
+        report_section_err("drop_acct", "world drop count mismatch");
+        return false;
+    }
+    return true;
+}
+
+fn main(): i32 {
+    var i: usize = 0;
+    while (i < FIXED_SEEDS.len()) {
+        if (!run_seed(FIXED_SEEDS[i], DEFAULT_OPS_PER_SEED, false)) {
+            return 1;
+        }
+        i += 1;
+    }
+
+    var j: usize = 0;
+    while (j < FIXED_SEEDS.len()) {
+        if (!run_seed(FIXED_SEEDS[j], FORCED_CAP_OPS_PER_SEED, true)) {
+            return 1;
+        }
+        j += 1;
+    }
+
+    if (!test_high_component_count()) {
+        return 1;
+    }
+    if (!test_generation_retirement()) {
+        return 1;
+    }
+    if (!test_world_drop_accounting()) {
+        return 1;
+    }
+
+    return 0;
+}
