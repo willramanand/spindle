@@ -1,0 +1,25 @@
+module fixture::escape_slice;
+
+struct Position {
+    x: f32;
+    y: f32;
+}
+
+fn id_slice(view: SliceMut<Position>): SliceMut<Position> {
+    return view;
+}
+
+fn escape_local_slice(fallback: SliceMut<Position>): SliceMut<Position> {
+    var items: Position[2] = [Position { x: 1.0, y: 2.0 }, Position { x: 3.0, y: 4.0 }];
+    let view: SliceMut<Position> = &mut items[0..2];
+    if (fallback.len() == 999) {
+        return fallback;
+    }
+    return id_slice(view);
+}
+
+fn main(): i32 {
+    var seed: Position[1] = [Position { x: 0.0, y: 0.0 }];
+    let escaped = escape_local_slice(&mut seed[0..1]);
+    return escaped.len() as i32;
+}

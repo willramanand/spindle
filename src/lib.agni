@@ -3,7 +3,9 @@ module spindle;
 
 pub import entity::{Entity, EntityDirectory, Location};
 pub import error::EcsError;
+pub import query::plan::{ENTITY_SLOT_SENTINEL, LayoutBinding, PreparedQuery};
 pub import query::terms::{ProjectionKind, ProjectionTerm, QueryTerms, Signature};
+pub import run::commands::{CommandEntry, CommandOp, Commands, RegisterFn};
 pub import run::diagnostics::{
     AccessMode,
     CommandRejectKind,
@@ -27,6 +29,8 @@ pub import run::graph::{
     SystemId,
 };
 pub import run::resources::{ResourceId, ResourceStore};
+pub import storage::archetype::{Archetype, ArchetypeCatalog, MAX_RECYCLED_BLOCKS};
+pub import storage::block::{Block, DEFAULT_BLOCK_TARGET_BYTES, compute_block_capacity};
 pub import storage::column::{
     ColumnOps,
     column_slice,

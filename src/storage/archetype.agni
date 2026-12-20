@@ -1,0 +1,851 @@
+/// Archetype storage tables, block recycling, and canonical signature catalog.
+module storage::archetype;
+
+import entity::{Entity, EntityDirectory, Location};
+import error::EcsError;
+import query::terms::Signature;
+import std::any::Any;
+import std::collection::{ArrayList, Map};
+import std::memory::core as mem;
+import std::memory::core::AllocError;
+import std::slice::TwoMut;
+import storage::block::{Block, DEFAULT_BLOCK_TARGET_BYTES, compute_block_capacity};
+import storage::column::{ColumnOps, push_typed};
+import storage::registry::{ComponentId, ComponentKind, TypeRegistry};
+
+/// Maximum number of empty blocks retained in an archetype's recycle pool.
+pub const MAX_RECYCLED_BLOCKS: usize = 4;
+
+const MAX_U32_INDEX: usize = 4294967295;
+
+fn map_alloc_error(e: AllocError): EcsError {
+    match (e) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+fn contains_u32(items: Slice<u32>, needle: u32): bool {
+    var i: usize = 0;
+    while (i < items.len()) {
+        if (items[i] == needle) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn remove_u32(items: &mut ArrayList<u32>, needle: u32) {
+    var i: usize = 0;
+    while (i < items.len()) {
+        if (items[i] == needle) {
+            let _removed = items.swap_remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// Homogeneous storage table holding all entities sharing a single canonical `Signature`.
+pub struct Archetype {
+    /// Dense archetype identifier within the owning `ArchetypeCatalog`.
+    pub id: u32;
+    /// Canonical sorted signature of all data and tag components in this archetype.
+    pub signature: Signature;
+    /// Sorted list of dense data component IDs owning columns in every block.
+    pub data_components: ArrayList<ComponentId>;
+    /// Column vtables aligned 1:1 with `data_components`.
+    pub data_ops: ArrayList<ColumnOps>;
+    /// Fixed row capacity assigned to newly allocated blocks in this archetype.
+    pub block_capacity: usize;
+    /// Block table indexed directly by `Location.block_id`.
+    pub blocks: ArrayList<Block>;
+    /// IDs of live blocks in `blocks` that currently have free row capacity.
+    pub non_full_blocks: ArrayList<u32>;
+    /// Pool of cleared empty blocks awaiting reuse (capped at `MAX_RECYCLED_BLOCKS`).
+    pub free_blocks: ArrayList<Block>;
+    /// IDs of stub slots in `blocks` left after dropping excess empty blocks.
+    vacant_block_ids: ArrayList<u32>;
+    /// Cached transition edges from adding component ID `k` to target archetype ID `v`.
+    pub add_edges: Map<u32, u32>;
+    /// Cached transition edges from removing component ID `k` to target archetype ID `v`.
+    pub remove_edges: Map<u32, u32>;
+    /// Total count of live entities currently stored across this archetype's blocks.
+    pub live_entities: usize;
+}
+
+/// Constructs a new empty archetype for `sig`, allocating column descriptors only for data components.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent A component ID in `sig` is not registered in `registry`.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Metadata buffer layout exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate archetype metadata.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Archetype.try_new(
+    id: u32,
+    sig: Signature,
+    registry: &TypeRegistry,
+    target_bytes: usize,
+    forced_cap: usize?
+): Self fails EcsError {
+    var data_components = ArrayList<ComponentId>.new();
+    var data_ops = ArrayList<ColumnOps>.new();
+    var data_sizes = ArrayList<usize>.new();
+
+    let raw_ids = sig.as_slice();
+    var i: usize = 0;
+    while (i < raw_ids.len()) {
+        let comp_id = ComponentId { raw: raw_ids[i] };
+        if let desc = registry.descriptor(comp_id) {
+            if (desc.kind == ComponentKind.data) {
+                match data_components.try_push(comp_id) {
+                    ok() => {},
+                    err(e) => {
+                        return err(map_alloc_error(e));
+                    }
+                }
+                match data_ops.try_push(desc.ops) {
+                    ok() => {},
+                    err(e) => {
+                        return err(map_alloc_error(e));
+                    }
+                }
+                match data_sizes.try_push(desc.size) {
+                    ok() => {},
+                    err(e) => {
+                        return err(map_alloc_error(e));
+                    }
+                }
+            }
+        } else {
+            return err(EcsError.component_absent);
+        }
+        i += 1;
+    }
+
+    var cap: usize = 1;
+    if let fc = forced_cap {
+        if (fc > 0) {
+            cap = fc;
+        }
+    } else {
+        cap = compute_block_capacity(
+            mem::size_of<Entity>(),
+            data_sizes.as_slice(),
+            target_bytes
+        );
+    }
+
+    var free_blocks = match ArrayList<Block>.try_with_capacity(MAX_RECYCLED_BLOCKS) {
+        ok(list) => move list,
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    };
+
+    return ok(
+        Archetype {
+            id: id,
+            signature: move sig,
+            data_components: move data_components,
+            data_ops: move data_ops,
+            block_capacity: cap,
+            blocks: ArrayList<Block>.new(),
+            non_full_blocks: ArrayList<u32>.new(),
+            free_blocks: move free_blocks,
+            vacant_block_ids: ArrayList<u32>.new(),
+            add_edges: Map<u32, u32>.new(),
+            remove_edges: Map<u32, u32>.new(),
+            live_entities: 0,
+        }
+    );
+}
+
+/// Returns the dense column slot index for data component `comp_id`, or `null` if absent or tag-only.
+pub fn Archetype.column_slot(self: &Self, comp_id: ComponentId): usize? {
+    return self.data_components.as_slice().binary_search(&comp_id).index();
+}
+
+/// Returns the ID of a block with available row capacity, reusing pooled blocks before allocating.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Block table exceeded `u32::MAX` or layout bounds.
+/// @fails out_of_memory Backing allocator failed to allocate a new block or tracking entry.
+/// @fails internal_invariant Recycled block identifier is out of bounds for `blocks`.
+pub fn Archetype.ensure_non_full_block(self: &mut Self): u32 fails EcsError {
+    while (!self.non_full_blocks.is_empty()) {
+        let last_idx = self.non_full_blocks.len() - 1;
+        let bid = self.non_full_blocks[last_idx];
+        let b_idx = bid as usize;
+        if (
+            b_idx < self.blocks.len() && self.blocks[b_idx].capacity > 0 &&
+                !self.blocks[b_idx].is_full()
+        ) {
+            return ok(bid);
+        }
+        let _stale = self.non_full_blocks.pop();
+    }
+
+    if let reused = self.free_blocks.pop() {
+        let rid = reused.id;
+        let r_idx = rid as usize;
+        if (r_idx >= self.blocks.len()) {
+            return err(EcsError.internal_invariant);
+        }
+        if (self.non_full_blocks.len() >= self.non_full_blocks.capacity()) {
+            match self.non_full_blocks.try_reserve(1) {
+                ok() => {},
+                err(e) => {
+                    self.free_blocks.push_within_capacity(move reused);
+                    return err(map_alloc_error(e));
+                }
+            }
+        }
+        self.blocks[r_idx] = move reused;
+        self.non_full_blocks.push_within_capacity(rid);
+        return ok(rid);
+    }
+
+    if let vid = self.vacant_block_ids.pop() {
+        let v_idx = vid as usize;
+        if (v_idx >= self.blocks.len()) {
+            return err(EcsError.internal_invariant);
+        }
+        if (self.non_full_blocks.len() >= self.non_full_blocks.capacity()) {
+            match self.non_full_blocks.try_reserve(1) {
+                ok() => {},
+                err(e) => {
+                    self.vacant_block_ids.push_within_capacity(vid);
+                    return err(map_alloc_error(e));
+                }
+            }
+        }
+        var blk = match Block.try_new(
+            vid,
+            self.block_capacity,
+            self.data_ops.as_slice()
+        ) {
+            ok(b) => move b,
+            err(e) => {
+                self.vacant_block_ids.push_within_capacity(vid);
+                return err(e);
+            }
+        };
+        self.blocks[v_idx] = move blk;
+        self.non_full_blocks.push_within_capacity(vid);
+        return ok(vid);
+    }
+
+    let next_idx = self.blocks.len();
+    if (next_idx > MAX_U32_INDEX) {
+        return err(EcsError.capacity_overflow);
+    }
+    let new_id = next_idx as u32;
+    let new_total = next_idx + 1;
+    match self.blocks.try_reserve(1) {
+        ok() => {},
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+    if (self.non_full_blocks.capacity() < new_total) {
+        match self.non_full_blocks.try_reserve(new_total - self.non_full_blocks.len()) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    }
+    if (self.vacant_block_ids.capacity() < new_total) {
+        match self.vacant_block_ids.try_reserve(new_total - self.vacant_block_ids.len()) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    }
+    var blk = try Block.try_new(new_id, self.block_capacity, self.data_ops.as_slice());
+    self.blocks.push_within_capacity(move blk);
+    self.non_full_blocks.push_within_capacity(new_id);
+    return ok(new_id);
+}
+
+/// Records that a row was appended to `block_id`, removing it from `non_full_blocks` once full.
+pub fn Archetype.on_row_added(self: &mut Self, block_id: u32) {
+    let idx = block_id as usize;
+    if (idx >= self.blocks.len()) {
+        return;
+    }
+    if (self.blocks[idx].capacity == 0) {
+        return;
+    }
+    self.live_entities += 1;
+    if (self.blocks[idx].is_full()) {
+        remove_u32(&mut self.non_full_blocks, block_id);
+    }
+}
+
+/// Records that a row was removed from `block_id`, recycling or reclaiming the block when emptied.
+pub fn Archetype.on_row_removed(self: &mut Self, block_id: u32) {
+    let idx = block_id as usize;
+    if (idx >= self.blocks.len()) {
+        return;
+    }
+    if (self.blocks[idx].capacity == 0) {
+        return;
+    }
+    if (self.live_entities > 0) {
+        self.live_entities -= 1;
+    }
+    if (self.blocks[idx].is_empty()) {
+        self.blocks[idx].clear(self.data_ops.as_slice());
+        remove_u32(&mut self.non_full_blocks, block_id);
+        let stub = Block {
+            id: block_id,
+            capacity: 0,
+            entities: ArrayList<Entity>.new(),
+            columns: ArrayList<Any>.new(),
+        };
+        let empty_blk = mem::replace(&mut self.blocks[idx], move stub);
+        if (self.free_blocks.len() < MAX_RECYCLED_BLOCKS) {
+            self.free_blocks.push_within_capacity(move empty_blk);
+        } else {
+            self.vacant_block_ids.push_within_capacity(block_id);
+        }
+        return;
+    }
+    if (
+        !self.blocks[idx].is_full() &&
+            !contains_u32(self.non_full_blocks.as_slice(), block_id)
+    ) {
+        self.non_full_blocks.push_within_capacity(block_id);
+    }
+}
+
+/// Deduplicated catalog mapping canonical component signatures to dense `Archetype` tables.
+pub struct ArchetypeCatalog {
+    archetypes: ArrayList<Archetype>;
+    by_hash: Map<u64, ArrayList<u32>>;
+    rev: u64;
+    target_block_bytes: usize;
+    forced_block_capacity: usize?;
+}
+
+/// Creates an empty catalog using `DEFAULT_BLOCK_TARGET_BYTES` for block sizing.
+pub fn ArchetypeCatalog.new(): Self {
+    return ArchetypeCatalog {
+        archetypes: ArrayList<Archetype>.new(),
+        by_hash: Map<u64, ArrayList<u32>>.new(),
+        rev: 0,
+        target_block_bytes: DEFAULT_BLOCK_TARGET_BYTES,
+        forced_block_capacity: null,
+    };
+}
+
+/// Creates an empty catalog whose blocks are sized against `target_bytes`.
+pub fn ArchetypeCatalog.with_block_target(target_bytes: usize): Self {
+    return ArchetypeCatalog {
+        archetypes: ArrayList<Archetype>.new(),
+        by_hash: Map<u64, ArrayList<u32>>.new(),
+        rev: 0,
+        target_block_bytes: target_bytes,
+        forced_block_capacity: null,
+    };
+}
+
+/// Creates an empty catalog whose blocks use a fixed row capacity `cap` (clamped to at least `1`).
+pub fn ArchetypeCatalog.with_forced_block_capacity(cap: usize): Self {
+    var clamped: usize = 1;
+    if (cap > 0) {
+        clamped = cap;
+    }
+    return ArchetypeCatalog {
+        archetypes: ArrayList<Archetype>.new(),
+        by_hash: Map<u64, ArrayList<u32>>.new(),
+        rev: 0,
+        target_block_bytes: DEFAULT_BLOCK_TARGET_BYTES,
+        forced_block_capacity: clamped,
+    };
+}
+
+/// Returns the existing archetype ID matching `sig`, or creates and indexes a new archetype.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent A component ID in `sig` is not registered in `registry`.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Archetype count exceeded `u32::MAX` or layout bounds.
+/// @fails out_of_memory Backing allocator failed to allocate archetype or index storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn ArchetypeCatalog.get_or_create(
+    self: &mut Self,
+    sig: Signature,
+    registry: &TypeRegistry
+): u32 fails EcsError {
+    let h = sig.hash_code();
+    if let bucket = self.by_hash.get(&h) {
+        let ids = bucket.as_slice();
+        var i: usize = 0;
+        while (i < ids.len()) {
+            let aid = ids[i];
+            if (self.archetypes[aid as usize].signature == sig) {
+                return ok(aid);
+            }
+            i += 1;
+        }
+    }
+
+    let next_idx = self.archetypes.len();
+    if (next_idx > MAX_U32_INDEX) {
+        return err(EcsError.capacity_overflow);
+    }
+    let new_id = next_idx as u32;
+    var arch = try Archetype.try_new(
+        new_id,
+        move sig,
+        registry,
+        self.target_block_bytes,
+        self.forced_block_capacity
+    );
+    match self.archetypes.try_reserve(1) {
+        ok() => {},
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+    if let bucket = self.by_hash.get_mut(&h) {
+        match bucket.try_push(new_id) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    } else {
+        var fresh = ArrayList<u32>.new();
+        match fresh.try_push(new_id) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+        match self.by_hash.try_insert(h, move fresh) {
+            ok(_prev) => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+    }
+    self.archetypes.push_within_capacity(move arch);
+    self.rev += 1;
+    return ok(new_id);
+}
+
+/// Borrows the archetype identified by `id`, or `null` if out of bounds.
+pub fn ArchetypeCatalog.get(self: &Self, id: u32): &Archetype? {
+    let idx = id as usize;
+    if (idx >= self.archetypes.len()) {
+        return null;
+    }
+    return &self.archetypes[idx];
+}
+
+/// Mutably borrows the archetype identified by `id`, or `null` if out of bounds.
+pub fn ArchetypeCatalog.get_mut(self: &mut Self, id: u32): &mut Archetype? {
+    let idx = id as usize;
+    if (idx >= self.archetypes.len()) {
+        return null;
+    }
+    return &mut self.archetypes[idx];
+}
+
+/// Mutably borrows two distinct archetypes `a` and `b`, or `null` if equal or out of bounds.
+pub fn ArchetypeCatalog.get_two_mut(self: &mut Self, a: u32, b: u32): TwoMut<Archetype>? {
+    return self.archetypes.checked_get_two_mut(a as usize, b as usize);
+}
+
+/// Returns the total number of archetypes stored in this catalog.
+pub fn ArchetypeCatalog.len(self: &Self): usize {
+    return self.archetypes.len();
+}
+
+/// Returns the monotonically increasing structural revision incremented on catalog changes.
+pub fn ArchetypeCatalog.revision(self: &Self): u64 {
+    return self.rev;
+}
+
+/// Removes all archetypes and hash buckets while advancing the catalog revision.
+pub fn ArchetypeCatalog.clear(self: &mut Self) {
+    self.archetypes.clear();
+    self.by_hash.clear();
+    self.rev += 1;
+}
+
+struct Pos {
+    x: f32;
+    y: f32;
+}
+
+struct Vel {
+    dx: f32;
+    dy: f32;
+}
+
+struct TagA {}
+
+struct TagB {}
+
+fn must_sig(ids: Slice<u32>): Signature {
+    match Signature.from_unsorted(ids) {
+        ok(s) => {
+            return s;
+        }
+        err(_) => {
+            assert(false, "Signature.from_unsorted failed");
+            return Signature.empty();
+        }
+    }
+}
+
+fn push_dummy_row(arch: &mut Archetype, block_id: u32, e: Entity, val: f32) {
+    let blk = &mut arch.blocks[block_id as usize];
+    match blk.try_reserve_one(arch.data_ops.as_slice()) {
+        ok() => {},
+        err(_) => {
+            assert(false, "try_reserve_one failed");
+            return;
+        }
+    }
+    blk.entities.push_within_capacity(e);
+    var c: usize = 0;
+    while (c < blk.columns.len()) {
+        match push_typed<Pos>(&mut blk.columns[c], Pos { x: val, y: val }) {
+            ok() => {},
+            err(_) => {
+                assert(false, "push_typed<Pos> failed");
+                return;
+            }
+        }
+        c += 1;
+    }
+    arch.on_row_added(block_id);
+}
+
+test "archetype tag-only and empty signatures skip dense columns" {
+    var reg = TypeRegistry.new();
+    let tag_a = match reg.register_tag<TagA>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register TagA failed");
+            return;
+        }
+    };
+    let tag_b = match reg.register_tag<TagB>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register TagB failed");
+            return;
+        }
+    };
+    let pos_id = match reg.register_data<Pos>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register Pos failed");
+            return;
+        }
+    };
+
+    var catalog = ArchetypeCatalog.with_block_target(32768);
+    let empty_id = match catalog.get_or_create(Signature.empty(), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create empty archetype failed");
+            return;
+        }
+    };
+    let tag_raw: u32[2] = [tag_b.raw, tag_a.raw];
+    let tag_id = match catalog.get_or_create(must_sig(&tag_raw), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create tag-only archetype failed");
+            return;
+        }
+    };
+    let mixed_raw: u32[2] = [tag_a.raw, pos_id.raw];
+    let mixed_id = match catalog.get_or_create(must_sig(&mixed_raw), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create mixed archetype failed");
+            return;
+        }
+    };
+
+    assert(empty_id != tag_id);
+    assert(tag_id != mixed_id);
+    assert(catalog.len() == 3);
+    assert(catalog.revision() == 3);
+
+    if let empty_arch = catalog.get(empty_id) {
+        assert(empty_arch.data_components.is_empty());
+        assert(empty_arch.data_ops.is_empty());
+        assert(empty_arch.column_slot(pos_id) == null);
+        assert(empty_arch.block_capacity == 32768 / mem::size_of<Entity>());
+    } else {
+        assert(false, "missing empty archetype");
+    }
+
+    if let tag_arch = catalog.get(tag_id) {
+        assert(tag_arch.data_components.is_empty());
+        assert(tag_arch.data_ops.is_empty());
+        assert(tag_arch.column_slot(tag_a) == null);
+        assert(tag_arch.column_slot(tag_b) == null);
+        assert(tag_arch.block_capacity == 32768 / mem::size_of<Entity>());
+    } else {
+        assert(false, "missing tag archetype");
+    }
+
+    if let mixed_arch = catalog.get(mixed_id) {
+        assert(mixed_arch.data_components.len() == 1);
+        assert(mixed_arch.data_ops.len() == 1);
+        assert(mixed_arch.column_slot(tag_a) == null);
+        if let slot = mixed_arch.column_slot(pos_id) {
+            assert(slot == 0);
+        } else {
+            assert(false, "expected Pos column slot 0");
+        }
+        assert(
+            mixed_arch.block_capacity == 32768 / (mem::size_of<Entity>() + mem::size_of<Pos>())
+        );
+    } else {
+        assert(false, "missing mixed archetype");
+    }
+
+    // Unknown component ID fails with component_absent.
+    let bad_raw: u32[1] = [999];
+    match catalog.get_or_create(must_sig(&bad_raw), &reg) {
+        ok(_) => {
+            assert(false, "expected component_absent");
+        }
+        err(e) => {
+            assert(e == EcsError.component_absent);
+        }
+    }
+    assert(catalog.len() == 3);
+    assert(catalog.revision() == 3);
+}
+
+test "archetype block allocation full tracking recycling and cap" {
+    var reg = TypeRegistry.new();
+    let pos_id = match reg.register_data<Pos>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register Pos failed");
+            return;
+        }
+    };
+    var dir = EntityDirectory.new();
+    let e = match dir.try_insert(Location { archetype_id: 0, block_id: 0, row: 0 }) {
+        ok(h) => h,
+        err(_) => {
+            assert(false, "insert entity failed");
+            return;
+        }
+    };
+
+    let raw: u32[1] = [pos_id.raw];
+    var arch = match Archetype.try_new(0, must_sig(&raw), &reg, 32768, 2) {
+        ok(a) => move a,
+        err(_) => {
+            assert(false, "Archetype.try_new failed");
+            return;
+        }
+    };
+    assert(arch.block_capacity == 2);
+
+    // Fill 6 blocks of capacity 2 (12 rows total).
+    var b: u32 = 0;
+    while (b < 6) {
+        let bid = match arch.ensure_non_full_block() {
+            ok(id) => id,
+            err(_) => {
+                assert(false, "ensure_non_full_block failed");
+                return;
+            }
+        };
+        assert(bid == b);
+        push_dummy_row(&mut arch, bid, e, 1.0);
+        push_dummy_row(&mut arch, bid, e, 2.0);
+        assert(arch.blocks[bid as usize].is_full());
+        b += 1;
+    }
+    assert(arch.live_entities == 12);
+    assert(arch.non_full_blocks.is_empty());
+    assert(arch.blocks.len() == 6);
+
+    // Empty all 6 blocks; recycle pool must cap at MAX_RECYCLED_BLOCKS.
+    b = 0;
+    while (b < 6) {
+        let b_idx = b as usize;
+        let _e1 = arch.blocks[b_idx].entities.pop();
+        assert(
+            (arch.data_ops[0].swap_remove_drop)(&mut arch.blocks[b_idx].columns[0], 0)
+        );
+        arch.on_row_removed(b);
+        assert(!arch.blocks[b_idx].is_full());
+        assert(arch.non_full_blocks.len() == 1);
+
+        let _e2 = arch.blocks[b_idx].entities.pop();
+        assert(
+            (arch.data_ops[0].swap_remove_drop)(&mut arch.blocks[b_idx].columns[0], 0)
+        );
+        arch.on_row_removed(b);
+        assert(arch.blocks[b_idx].is_empty());
+        b += 1;
+    }
+    assert(arch.live_entities == 0);
+    assert(arch.non_full_blocks.is_empty());
+    assert(arch.free_blocks.len() == MAX_RECYCLED_BLOCKS);
+    assert(arch.vacant_block_ids.len() == 2);
+
+    // on_row_added on a capacity == 0 stub must be ignored.
+    arch.on_row_added(0);
+    assert(arch.live_entities == 0);
+
+    // Re-filling 6 blocks reuses all 4 pooled blocks and both vacant stub IDs.
+    b = 0;
+    while (b < 6) {
+        let reused = match arch.ensure_non_full_block() {
+            ok(id) => id,
+            err(_) => {
+                assert(false, "reuse ensure_non_full_block failed");
+                return;
+            }
+        };
+        assert(arch.blocks.len() == 6);
+        assert(arch.blocks[reused as usize].id == reused);
+        assert(arch.blocks[reused as usize].capacity == 2);
+        push_dummy_row(&mut arch, reused, e, 3.0);
+        push_dummy_row(&mut arch, reused, e, 4.0);
+        b += 1;
+    }
+    assert(arch.blocks.len() == 6);
+    assert(arch.free_blocks.is_empty());
+    assert(arch.vacant_block_ids.is_empty());
+    assert(arch.live_entities == 12);
+}
+
+test "catalog deduplication get_two_mut and clear" {
+    var reg = TypeRegistry.new();
+    let pos_id = match reg.register_data<Pos>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register Pos failed");
+            return;
+        }
+    };
+    let vel_id = match reg.register_data<Vel>() {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "register Vel failed");
+            return;
+        }
+    };
+
+    var catalog = ArchetypeCatalog.with_forced_block_capacity(8);
+    assert(catalog.len() == 0);
+    assert(catalog.revision() == 0);
+
+    let pv_a: u32[2] = [pos_id.raw, vel_id.raw];
+    let pv_b: u32[2] = [vel_id.raw, pos_id.raw];
+    let p_only: u32[1] = [pos_id.raw];
+
+    let id_pv1 = match catalog.get_or_create(must_sig(&pv_a), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create pv1 failed");
+            return;
+        }
+    };
+    let id_pv2 = match catalog.get_or_create(must_sig(&pv_b), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "lookup pv2 failed");
+            return;
+        }
+    };
+    let id_p = match catalog.get_or_create(must_sig(&p_only), &reg) {
+        ok(id) => id,
+        err(_) => {
+            assert(false, "create p_only failed");
+            return;
+        }
+    };
+
+    assert(id_pv1 == id_pv2);
+    assert(id_pv1 != id_p);
+    assert(catalog.len() == 2);
+    assert(catalog.revision() == 2);
+    assert(catalog.get(99) == null);
+    assert(catalog.get_mut(99) == null);
+    assert(catalog.get_two_mut(id_pv1, id_pv1) == null);
+    assert(catalog.get_two_mut(id_pv1, 99) == null);
+
+    if let pair = catalog.get_two_mut(id_p, id_pv1) {
+        pair.first.add_edges.insert(vel_id.raw, id_pv1);
+        pair.second.remove_edges.insert(vel_id.raw, id_p);
+    } else {
+        assert(false, "get_two_mut failed");
+        return;
+    }
+
+    if let p_arch = catalog.get(id_p) {
+        assert(p_arch.add_edges.get(&vel_id.raw) != null);
+        assert(p_arch.block_capacity == 8);
+    }
+    if let pv_arch = catalog.get(id_pv1) {
+        assert(pv_arch.remove_edges.get(&vel_id.raw) != null);
+        assert(pv_arch.column_slot(pos_id) != null);
+        assert(pv_arch.column_slot(vel_id) != null);
+    }
+
+    catalog.clear();
+    assert(catalog.len() == 0);
+    assert(catalog.revision() == 3);
+    assert(catalog.get(id_pv1) == null);
+}

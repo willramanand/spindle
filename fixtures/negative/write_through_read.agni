@@ -1,0 +1,16 @@
+module fixture::write_through_read;
+
+struct Position {
+    x: f32;
+    y: f32;
+}
+
+fn mutate_shared(p: &Position) {
+    p.x = 42.0;
+}
+
+fn main(): i32 {
+    let pos = Position { x: 1.0, y: 2.0 };
+    mutate_shared(&pos);
+    return 0;
+}

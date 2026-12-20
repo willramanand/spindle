@@ -1,0 +1,387 @@
+/// Contiguous archetype storage blocks backed by type-erased dense columns.
+module storage::block;
+
+import entity::{Entity, EntityDirectory, Location};
+import error::EcsError;
+import std::any::Any;
+import std::collection::ArrayList;
+import std::memory::core as mem;
+import std::memory::core::AllocError;
+import std::slice;
+import std::slice::TwoMut;
+import storage::column::{
+    ColumnOps,
+    column_slice,
+    column_slice_mut,
+    make_column_ops,
+    push_typed
+};
+
+/// Default byte budget used to size each archetype block.
+pub const DEFAULT_BLOCK_TARGET_BYTES: usize = 32768;
+
+fn map_alloc_error(e: AllocError): EcsError {
+    match (e) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+/// Computes the row capacity for a block given `entity_size`, dense column byte sizes, and `target_bytes`.
+///
+/// Uses checked addition to compute row stride, ignoring zero-sized entries.
+/// Returns `1` if row stride is `0`, overflows `usize`, or exceeds `target_bytes`.
+pub fn compute_block_capacity(
+    entity_size: usize,
+    data_sizes: Slice<usize>,
+    target_bytes: usize
+): usize {
+    let max_usize = ~(0 as usize);
+    var stride: usize = entity_size;
+    var i: usize = 0;
+    while (i < data_sizes.len()) {
+        let s = data_sizes[i];
+        if (s != 0) {
+            if (s > max_usize - stride) {
+                return 1;
+            }
+            stride += s;
+        }
+        i += 1;
+    }
+    if (stride == 0 || target_bytes < stride) {
+        return 1;
+    }
+    return target_bytes / stride;
+}
+
+/// Fixed-capacity chunk holding parallel entity handles and type-erased component columns.
+pub struct Block {
+    /// Stable block identifier (index within the owning archetype's `blocks` table).
+    pub id: u32;
+    /// Maximum number of rows this block is sized to hold.
+    pub capacity: usize;
+    /// Parallel dense list of live entity handles owning each row.
+    pub entities: ArrayList<Entity>;
+    /// Parallel dense list of type-erased `ArrayList<T>` component columns.
+    pub columns: ArrayList<Any>;
+}
+
+/// Allocates a new empty block with pre-reserved capacity for `capacity` rows across all columns.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Column or entity buffer layout exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to allocate block storage.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Block.try_new(
+    id: u32,
+    capacity: usize,
+    data_ops: Slice<ColumnOps>
+): Self fails EcsError {
+    var entities = match ArrayList<Entity>.try_with_capacity(capacity) {
+        ok(list) => move list,
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    };
+    var columns = match ArrayList<Any>.try_with_capacity(data_ops.len()) {
+        ok(list) => move list,
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    };
+    var i: usize = 0;
+    while (i < data_ops.len()) {
+        let col = match (data_ops[i].create)(capacity) {
+            ok(c) => move c,
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        };
+        columns.push_within_capacity(move col);
+        i += 1;
+    }
+    return ok(
+        Block { id: id, capacity: capacity, entities: move entities, columns: move columns, }
+    );
+}
+
+/// Returns the number of live rows currently stored in this block.
+pub fn Block.len(self: &Self): usize {
+    return self.entities.len();
+}
+
+/// Returns `true` when this block currently holds no rows.
+pub fn Block.is_empty(self: &Self): bool {
+    return self.entities.is_empty();
+}
+
+/// Returns `true` when this block has reached or exceeded its row capacity.
+pub fn Block.is_full(self: &Self): bool {
+    return self.entities.len() >= self.capacity;
+}
+
+/// Borrows the dense slice of entity handles owning each row.
+pub fn Block.entities_slice(self: &Self): Slice<Entity> {
+    return self.entities.as_slice();
+}
+
+/// Borrows the type-erased column at `col_idx`, or `null` if out of range.
+pub fn Block.column_ref(self: &Self, col_idx: usize): &Any? {
+    if (col_idx >= self.columns.len()) {
+        return null;
+    }
+    return &self.columns[col_idx];
+}
+
+/// Mutably borrows the type-erased column at `col_idx`, or `null` if out of range.
+pub fn Block.column_mut(self: &mut Self, col_idx: usize): &mut Any? {
+    if (col_idx >= self.columns.len()) {
+        return null;
+    }
+    return &mut self.columns[col_idx];
+}
+
+/// Mutably borrows two distinct columns `i` and `j`, or `null` if equal or out of bounds.
+pub fn Block.columns_two_mut(self: &mut Self, i: usize, j: usize): TwoMut<Any>? {
+    return self.columns.checked_get_two_mut(i, j);
+}
+
+/// Reserves capacity for at least one additional row across `entities` and every column.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Buffer growth layout exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow entity or column storage.
+/// @fails internal_invariant `data_ops` length does not match `self.columns` length.
+pub fn Block.try_reserve_one(self: &mut Self, data_ops: Slice<ColumnOps>) fails EcsError {
+    if (data_ops.len() != self.columns.len()) {
+        return err(EcsError.internal_invariant);
+    }
+    match self.entities.try_reserve(1) {
+        ok() => {},
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+    var i: usize = 0;
+    while (i < self.columns.len()) {
+        match (data_ops[i].reserve)(&mut self.columns[i], 1) {
+            ok() => {},
+            err(e) => {
+                return err(map_alloc_error(e));
+            }
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+/// Drops all rows from `entities` and every column while retaining allocated capacity.
+pub fn Block.clear(self: &mut Self, data_ops: Slice<ColumnOps>) {
+    assert(
+        data_ops.len() == self.columns.len(),
+        "Block.clear: data_ops length mismatch"
+    );
+    self.entities.clear();
+    var i: usize = 0;
+    while (i < self.columns.len()) {
+        (data_ops[i].clear)(&mut self.columns[i]);
+        i += 1;
+    }
+}
+
+test "compute_block_capacity sizing tiers and edge cases" {
+    let entity_sz = mem::size_of<Entity>();
+    assert(entity_sz > 0);
+    assert(DEFAULT_BLOCK_TARGET_BYTES == 32768);
+
+    // 16 KiB, 32 KiB, 64 KiB scaling with exact stride.
+    let sizes: usize[3] = [8, 0, 16];
+    let stride = entity_sz + 24;
+    assert(compute_block_capacity(entity_sz, &sizes, 16384) == 16384 / stride);
+    assert(compute_block_capacity(entity_sz, &sizes, 32768) == 32768 / stride);
+    assert(compute_block_capacity(entity_sz, &sizes, 65536) == 65536 / stride);
+
+    // Empty data sizes (entity-only or tag-only archetype).
+    let empty = slice::empty<usize>();
+    assert(compute_block_capacity(entity_sz, empty, 32768) == 32768 / entity_sz);
+
+    // Zero stride guard.
+    assert(compute_block_capacity(0, empty, 32768) == 1);
+
+    // Oversized row falls back to capacity 1.
+    let huge: usize[1] = [131072];
+    assert(compute_block_capacity(entity_sz, &huge, 32768) == 1);
+
+    // Checked arithmetic overflow guard falls back to capacity 1.
+    let max_u = ~(0 as usize);
+    let overflow_sizes: usize[2] = [max_u, 1];
+    assert(compute_block_capacity(entity_sz, &overflow_sizes, 65536) == 1);
+}
+
+test "block lifecycle column access two_mut reserve and clear" {
+    let ops: ColumnOps[2] = [make_column_ops<i32>(), make_column_ops<u64>()];
+    var blk = match Block.try_new(7, 4, &ops) {
+        ok(b) => move b,
+        err(_) => {
+            assert(false, "Block.try_new failed");
+            return;
+        }
+    };
+    assert(blk.id == 7);
+    assert(blk.capacity == 4);
+    assert(blk.len() == 0);
+    assert(blk.is_empty());
+    assert(!blk.is_full());
+    assert(blk.column_ref(2) == null);
+    assert(blk.column_mut(2) == null);
+    assert(blk.columns_two_mut(0, 0) == null);
+    assert(blk.columns_two_mut(0, 2) == null);
+
+    var dir = EntityDirectory.new();
+    let e0 = match dir.try_insert(Location { archetype_id: 0, block_id: 7, row: 0 }) {
+        ok(e) => e,
+        err(_) => {
+            assert(false, "insert e0 failed");
+            return;
+        }
+    };
+    let e1 = match dir.try_insert(Location { archetype_id: 0, block_id: 7, row: 1 }) {
+        ok(e) => e,
+        err(_) => {
+            assert(false, "insert e1 failed");
+            return;
+        }
+    };
+
+    match blk.try_reserve_one(&ops) {
+        ok() => {},
+        err(_) => {
+            assert(false, "try_reserve_one failed");
+            return;
+        }
+    }
+    blk.entities.push_within_capacity(e0);
+    if let c0 = blk.column_mut(0) {
+        match push_typed<i32>(c0, 11) {
+            ok() => {},
+            err(_) => {
+                assert(false, "push i32 failed");
+                return;
+            }
+        }
+    } else {
+        assert(false, "missing column 0");
+        return;
+    }
+    if let c1 = blk.column_mut(1) {
+        match push_typed<u64>(c1, 22) {
+            ok() => {},
+            err(_) => {
+                assert(false, "push u64 failed");
+                return;
+            }
+        }
+    } else {
+        assert(false, "missing column 1");
+        return;
+    }
+
+    blk.entities.push_within_capacity(e1);
+    if let pair = blk.columns_two_mut(0, 1) {
+        match push_typed<i32>(pair.first, 33) {
+            ok() => {},
+            err(_) => {
+                assert(false, "push pair.first failed");
+                return;
+            }
+        }
+        match push_typed<u64>(pair.second, 44) {
+            ok() => {},
+            err(_) => {
+                assert(false, "push pair.second failed");
+                return;
+            }
+        }
+    } else {
+        assert(false, "columns_two_mut(0, 1) failed");
+        return;
+    }
+
+    assert(blk.len() == 2);
+    assert(!blk.is_empty());
+    assert(!blk.is_full());
+    assert(blk.entities_slice().len() == 2);
+    assert(blk.entities_slice()[0] == e0);
+    assert(blk.entities_slice()[1] == e1);
+
+    if let c0 = blk.column_ref(0) {
+        if let s0 = column_slice<i32>(c0) {
+            assert(s0.len() == 2);
+            assert(s0[0] == 11);
+            assert(s0[1] == 33);
+        } else {
+            assert(false, "expected i32 slice");
+        }
+    }
+    if let c1 = blk.column_mut(1) {
+        if let s1 = column_slice_mut<u64>(c1) {
+            s1[1] = 99;
+        } else {
+            assert(false, "expected u64 slice mut");
+        }
+    }
+    if let c1 = blk.column_ref(1) {
+        if let s1 = column_slice<u64>(c1) {
+            assert(s1[1] == 99);
+        } else {
+            assert(false, "expected u64 slice");
+        }
+    }
+
+    let wrong_ops: ColumnOps[1] = [make_column_ops<i32>()];
+    match blk.try_reserve_one(&wrong_ops) {
+        ok() => {
+            assert(false, "expected internal_invariant on mismatched data_ops");
+        }
+        err(e) => {
+            assert(e == EcsError.internal_invariant);
+        }
+    }
+
+    blk.clear(&ops);
+    assert(blk.is_empty());
+    assert(blk.entities.capacity() >= 4);
+    assert((ops[0].len)(&blk.columns[0]) == 0);
+    assert((ops[1].len)(&blk.columns[1]) == 0);
+    assert((ops[0].capacity)(&blk.columns[0]) >= 4);
+    assert((ops[1].capacity)(&blk.columns[1]) >= 4);
+}

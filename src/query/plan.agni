@@ -1,0 +1,349 @@
+/// World-bound prepared query plans and cached per-layout column bindings.
+module query::plan;
+
+import error::EcsError;
+import query::terms::QueryTerms;
+import std::collection::ArrayList;
+import std::memory::core::AllocError;
+
+/// Sentinel slot value stored in `LayoutBinding.column_slots` for `ProjectionKind.entity` terms.
+pub const ENTITY_SLOT_SENTINEL: u32 = 0xFFFFFFFF;
+
+fn map_alloc_error(err_val: AllocError): EcsError {
+    match (err_val) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+/// Cached mapping from a query's projection terms to dense column slots for one archetype.
+///
+/// Entries in `column_slots` follow the owning query's projection declaration order, using
+/// `ENTITY_SLOT_SENTINEL` for `ProjectionKind.entity` terms.
+pub struct LayoutBinding {
+    /// Identifier of the matching archetype layout.
+    pub archetype_id: u32;
+    /// Dense column slot index per projection term, or `ENTITY_SLOT_SENTINEL` for entity terms.
+    pub column_slots: ArrayList<u32>;
+}
+
+/// World-bound query plan caching matching archetype IDs and per-layout column slots.
+///
+/// Stores only IDs, counters, and column slot indices — never row addresses or live references.
+pub struct PreparedQuery {
+    bound_world_id: u64;
+    bound_world_generation: u64;
+    query_terms: QueryTerms;
+    cached_bindings: ArrayList<LayoutBinding>;
+    scanned_catalog_len: usize;
+    dirty: bool;
+}
+
+/// Creates a new dirty `PreparedQuery` bound to `world_id` and `world_generation`.
+pub fn PreparedQuery.new(world_id: u64, world_generation: u64, terms: QueryTerms): Self {
+    return PreparedQuery {
+        bound_world_id: world_id,
+        bound_world_generation: world_generation,
+        query_terms: move terms,
+        cached_bindings: ArrayList<LayoutBinding>.new(),
+        scanned_catalog_len: 0,
+        dirty: true,
+    };
+}
+
+/// Returns the identifier of the world this plan is bound to.
+pub fn PreparedQuery.world_id(self: &Self): u64 {
+    return self.bound_world_id;
+}
+
+/// Returns the world structural generation this plan was bound at.
+pub fn PreparedQuery.world_generation(self: &Self): u64 {
+    return self.bound_world_generation;
+}
+
+/// Borrows the validated query terms for this plan.
+pub fn PreparedQuery.terms(self: &Self): &QueryTerms {
+    return &self.query_terms;
+}
+
+/// Invalidates cached bindings and mutably borrows the query terms for this plan.
+pub fn PreparedQuery.terms_mut(self: &mut Self): &mut QueryTerms {
+    self.invalidate();
+    return &mut self.query_terms;
+}
+
+/// Borrows the cached per-archetype layout bindings.
+pub fn PreparedQuery.bindings(self: &Self): Slice<LayoutBinding> {
+    return self.cached_bindings.as_slice();
+}
+
+/// Returns the archetype catalog length covered by the last scan.
+pub fn PreparedQuery.last_catalog_len(self: &Self): usize {
+    return self.scanned_catalog_len;
+}
+
+/// Returns `true` when this plan must be rescanned from the beginning of the catalog.
+pub fn PreparedQuery.is_dirty(self: &Self): bool {
+    return self.dirty;
+}
+
+/// Clears all cached bindings and resets scan state so the plan rescans on next use.
+pub fn PreparedQuery.invalidate(self: &mut Self) {
+    self.cached_bindings.clear();
+    self.scanned_catalog_len = 0;
+    self.dirty = true;
+}
+
+/// Records that the archetype catalog has been scanned through `catalog_len`.
+pub fn PreparedQuery.mark_scanned(self: &mut Self, catalog_len: usize) {
+    self.scanned_catalog_len = catalog_len;
+    self.dirty = false;
+}
+
+/// Appends a cached archetype `LayoutBinding` to this plan.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan `binding.column_slots.len()` does not match the query's projection length.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Binding buffer size calculation exceeded representable bounds.
+/// @fails out_of_memory Backing allocator failed to grow the cached binding list.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn PreparedQuery.add_binding(self: &mut Self, binding: LayoutBinding) fails EcsError {
+    if (binding.column_slots.len() != self.query_terms.projection_terms().len()) {
+        return err(EcsError.invalid_plan);
+    }
+    match self.cached_bindings.try_push(move binding) {
+        ok() => {
+            return ok();
+        }
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+}
+
+/// Verifies that this plan belongs to `world_id` and matches `world_generation`.
+///
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Plan is bound to a different `world_id`.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Plan `world_generation` does not match the caller's generation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn PreparedQuery.validate_world(
+    self: &Self,
+    world_id: u64,
+    world_generation: u64
+) fails EcsError {
+    if (self.bound_world_id != world_id) {
+        return err(EcsError.wrong_world);
+    }
+    if (self.bound_world_generation != world_generation) {
+        return err(EcsError.invalid_plan);
+    }
+    return ok();
+}
+
+test "prepared query world and generation validation" {
+    var terms = QueryTerms.new();
+    match terms.add_entity() {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_entity failed");
+            return;
+        }
+    }
+    let plan = PreparedQuery.new(42, 7, move terms);
+    assert(plan.world_id() == 42, "world_id mismatch");
+    assert(plan.world_generation() == 7, "world_generation mismatch");
+    assert(plan.is_dirty(), "new plan must start dirty");
+    assert(plan.last_catalog_len() == 0, "new plan catalog len must be 0");
+    assert(plan.bindings().is_empty(), "new plan bindings must be empty");
+
+    match plan.validate_world(42, 7) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "matching world and generation must succeed");
+        }
+    }
+
+    match plan.validate_world(99, 7) {
+        ok() => {
+            assert(false, "different world_id must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.wrong_world, "expected wrong_world");
+        }
+    }
+
+    match plan.validate_world(42, 8) {
+        ok() => {
+            assert(false, "different world_generation must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan, "expected invalid_plan");
+        }
+    }
+}
+
+test "prepared query bindings incremental scan and invalidation" {
+    var terms = QueryTerms.new();
+    match terms.add_entity() {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_entity failed");
+            return;
+        }
+    }
+    var plan = PreparedQuery.new(1, 1, move terms);
+
+    match plan.terms_mut().add_write(10) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_write failed");
+            return;
+        }
+    }
+    match plan.terms_mut().add_read(20) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_read failed");
+            return;
+        }
+    }
+    assert(plan.terms().projection_terms().len() == 3, "expected 3 projection terms");
+
+    var slots_a = ArrayList<u32>.new();
+    slots_a.push(ENTITY_SLOT_SENTINEL);
+    slots_a.push(2);
+    slots_a.push(0);
+    let bind_a = LayoutBinding { archetype_id: 3, column_slots: move slots_a };
+    match plan.add_binding(move bind_a) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_binding bind_a failed");
+            return;
+        }
+    }
+    plan.mark_scanned(5);
+    assert(!plan.is_dirty(), "plan must be clean after mark_scanned");
+    assert(plan.last_catalog_len() == 5, "expected last_catalog_len 5");
+    assert(plan.bindings().len() == 1, "expected 1 binding after first scan");
+    assert(plan.bindings()[0].archetype_id == 3, "expected archetype_id 3");
+    assert(
+        plan.bindings()[0].column_slots[0] == ENTITY_SLOT_SENTINEL,
+        "expected entity sentinel at slot 0"
+    );
+    assert(plan.bindings()[0].column_slots[1] == 2, "expected column slot 2");
+    assert(plan.bindings()[0].column_slots[2] == 0, "expected column slot 0");
+
+    // Incremental scan appends new matching layout and advances catalog cursor.
+    var slots_b = ArrayList<u32>.new();
+    slots_b.push(ENTITY_SLOT_SENTINEL);
+    slots_b.push(1);
+    slots_b.push(3);
+    let bind_b = LayoutBinding { archetype_id: 8, column_slots: move slots_b };
+    match plan.add_binding(move bind_b) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_binding bind_b failed");
+            return;
+        }
+    }
+    plan.mark_scanned(9);
+    assert(!plan.is_dirty(), "plan must remain clean after incremental mark_scanned");
+    assert(plan.last_catalog_len() == 9, "expected last_catalog_len 9");
+    assert(plan.bindings().len() == 2, "expected 2 bindings after incremental scan");
+    assert(plan.bindings()[1].archetype_id == 8, "expected archetype_id 8");
+
+    // Mismatched column_slots length must fail with invalid_plan and leave bindings intact.
+    var short_slots = ArrayList<u32>.new();
+    short_slots.push(ENTITY_SLOT_SENTINEL);
+    short_slots.push(1);
+    let short_bind = LayoutBinding { archetype_id: 99, column_slots: move short_slots };
+    match plan.add_binding(move short_bind) {
+        ok() => {
+            assert(false, "short column_slots must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan, "expected invalid_plan for short slots");
+        }
+    }
+    var long_slots = ArrayList<u32>.new();
+    long_slots.push(ENTITY_SLOT_SENTINEL);
+    long_slots.push(1);
+    long_slots.push(2);
+    long_slots.push(3);
+    let long_bind = LayoutBinding { archetype_id: 100, column_slots: move long_slots };
+    match plan.add_binding(move long_bind) {
+        ok() => {
+            assert(false, "long column_slots must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.invalid_plan, "expected invalid_plan for long slots");
+        }
+    }
+    assert(
+        plan.bindings().len() == 2,
+        "rejected bindings must not alter cached bindings"
+    );
+
+    // Invalidation clears cached bindings and resets scan cursor.
+    plan.invalidate();
+    assert(plan.is_dirty(), "plan must be dirty after invalidate");
+    assert(plan.last_catalog_len() == 0, "last_catalog_len must reset to 0");
+    assert(plan.bindings().is_empty(), "bindings must be cleared after invalidate");
+
+    // Mutating terms via terms_mut must automatically invalidate cached scan state.
+    var slots_c = ArrayList<u32>.new();
+    slots_c.push(ENTITY_SLOT_SENTINEL);
+    slots_c.push(0);
+    slots_c.push(1);
+    let bind_c = LayoutBinding { archetype_id: 12, column_slots: move slots_c };
+    match plan.add_binding(move bind_c) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_binding bind_c failed");
+            return;
+        }
+    }
+    plan.mark_scanned(13);
+    assert(!plan.is_dirty(), "plan must be clean before terms_mut");
+    assert(plan.bindings().len() == 1, "expected 1 binding before terms_mut");
+    match plan.terms_mut().add_exclude(30) {
+        ok() => {},
+        err(_e) => {
+            assert(false, "add_exclude failed");
+            return;
+        }
+    }
+    assert(plan.is_dirty(), "terms_mut must mark plan dirty");
+    assert(plan.last_catalog_len() == 0, "terms_mut must reset last_catalog_len");
+    assert(plan.bindings().is_empty(), "terms_mut must clear cached bindings");
+}

@@ -207,8 +207,23 @@ pub fn ScheduleGraph.new(): Self {
 }
 
 /// Registers a new phase at the end of the schedule and returns its `PhaseId`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
 /// @fails invalid_phase A phase with the same name is already registered.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
 /// @fails capacity_overflow The number of phases exceeds `u32` capacity.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
 pub fn ScheduleGraph.add_phase(
     self: &mut Self,
     name: StringView,
@@ -435,10 +450,23 @@ fn collect_write_conflicts(
 }
 
 /// Validates and registers a system declaration, assigning its canonical `SystemId`.
-/// @fails invalid_phase `decl.phase` does not refer to a registered phase.
-/// @fails invalid_plan A system with the same name is already registered.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
 /// @fails conflicting_access The system declares overlapping internal write/write or read/write access.
+/// @fails invalid_plan A system with the same name is already registered.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase `decl.phase` does not refer to a registered phase.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
 /// @fails capacity_overflow The number of systems exceeds `u32` capacity.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
 pub fn ScheduleGraph.add_system(self: &mut Self, decl: SystemDecl): SystemId fails EcsError {
     if ((decl.phase.raw as usize) >= self.phases.len()) {
         return err(EcsError.invalid_phase);
@@ -567,10 +595,23 @@ pub fn ScheduleGraph.find_cycle_path(self: &Self): ArrayList<u32> {
 }
 
 /// Validates ordering constraints, barriers, and conflicts, returning a deterministic `CompiledPlan`.
-/// @fails unknown_system A `before` or `after` dependency targets an unregistered system ID.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Never emitted by this operation.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
 /// @fails invalid_phase An ordering edge points backward from a later phase to an earlier phase.
 /// @fails dependency_cycle Systems within a phase contain a directed dependency cycle.
+/// @fails unknown_system A `before` or `after` dependency targets an unregistered system ID.
 /// @fails missing_barrier A phase containing command-producing systems has no barrier at or after it.
+/// @fails capacity_overflow Never emitted by this operation.
+/// @fails out_of_memory Never emitted by this operation.
+/// @fails internal_invariant Never emitted by this operation.
 pub fn ScheduleGraph.compile(self: &Self): CompiledPlan fails EcsError {
     let edges = try collect_validated_edges(&self.systems);
     let n = self.systems.len();

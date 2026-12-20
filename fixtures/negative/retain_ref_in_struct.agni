@@ -1,0 +1,19 @@
+module fixture::retain_ref_in_struct;
+
+struct Position {
+    x: f32;
+    y: f32;
+}
+
+struct Holder {
+    pos: &Position;
+}
+
+fn main(): i32 {
+    let p = Position { x: 1.0, y: 2.0 };
+    let h = Holder { pos: &p };
+    if (h.pos.x > 0.0) {
+        return 0;
+    }
+    return 1;
+}

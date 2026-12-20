@@ -1,0 +1,19 @@
+module fixture::mutate_during_borrow;
+
+import std::collection::ArrayList;
+
+struct Position {
+    x: f32;
+    y: f32;
+}
+
+fn main(): i32 {
+    var items = ArrayList<Position>.new();
+    items.push(Position { x: 1.0, y: 2.0 });
+    let r: &Position = &items[0];
+    items.push(Position { x: 3.0, y: 4.0 });
+    if (r.x > 0.0) {
+        return 0;
+    }
+    return 1;
+}

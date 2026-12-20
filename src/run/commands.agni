@@ -1,0 +1,606 @@
+/// Deferred owned command buffer isolated from `World` borrows.
+module run::commands;
+
+import entity::{Entity, EntityDirectory, Location};
+import error::EcsError;
+import std::any::Any;
+import std::cell::Cell;
+import std::collection::ArrayList;
+import std::memory::core as mem;
+import std::memory::core::AllocError;
+import std::reflect;
+import std::reflect::TypeId;
+import std::shared::Shared;
+import storage::registry::{ComponentId, TypeRegistry};
+
+const MAX_ORDINAL: u64 = 18446744073709551615;
+
+/// Type-erased callback that ensures a component or tag type is registered in a `TypeRegistry`.
+pub type RegisterFn = fn(&mut TypeRegistry): Result<ComponentId, EcsError>;
+
+fn map_alloc_error(err_val: AllocError): EcsError {
+    match (err_val) {
+        .out_of_memory => {
+            return EcsError.out_of_memory;
+        }
+        .invalid_layout => {
+            return EcsError.capacity_overflow;
+        }
+    }
+}
+
+fn register_data_erased<T: Owned>(reg: &mut TypeRegistry): Result<ComponentId, EcsError> {
+    return reg.register_data<T>();
+}
+
+fn register_tag_erased<T: Owned>(reg: &mut TypeRegistry): Result<ComponentId, EcsError> {
+    return reg.register_tag<T>();
+}
+
+/// Deferred structural or component mutation queued for deterministic barrier playback.
+pub enum CommandOp {
+    /// Destroys `entity` and drops all of its owned component values.
+    destroy {
+        /// Target entity handle to destroy.
+        pub entity: Entity,
+    },
+    /// Attaches a zero-sized tag component identified by `type_id` to `entity`.
+    add_tag {
+        /// Target entity handle to modify.
+        pub entity: Entity,
+        /// Compiler type identity of the tag component.
+        pub type_id: TypeId,
+        /// Type-erased callback registering the tag component in `TypeRegistry`.
+        pub register_fn: RegisterFn,
+    },
+    /// Removes the component identified by `type_id` from `entity`.
+    remove_component {
+        /// Target entity handle to modify.
+        pub entity: Entity,
+        /// Compiler type identity of the component to remove.
+        pub type_id: TypeId,
+    },
+    /// Adds a dense data component payload identified by `type_id` to `entity`.
+    add_component {
+        /// Target entity handle to modify.
+        pub entity: Entity,
+        /// Compiler type identity of the component to add.
+        pub type_id: TypeId,
+        /// Type-erased callback registering the data component in `TypeRegistry`.
+        pub register_fn: RegisterFn,
+        /// Owned type-erased component value to move into the destination column.
+        pub payload: Any,
+    },
+    /// Replaces an existing component value identified by `type_id` on `entity`.
+    replace_component {
+        /// Target entity handle to modify.
+        pub entity: Entity,
+        /// Compiler type identity of the component to replace.
+        pub type_id: TypeId,
+        /// Owned type-erased replacement component value.
+        pub payload: Any,
+    },
+}
+
+/// Single queued command paired with monotonic ordering and schedule context metadata.
+pub struct CommandEntry {
+    /// Monotonically increasing queue sequence number assigned at enqueue time.
+    pub ordinal: u64;
+    /// Schedule phase index active when the command was recorded.
+    pub phase_index: u32;
+    /// Synchronization barrier index active when the command was recorded.
+    pub barrier_index: u32;
+    /// System ordinal within the barrier active when the command was recorded.
+    pub system_ordinal: u32;
+    /// Partition identifier active when the command was recorded.
+    pub partition_id: u32;
+    /// Deferred operation payload to execute during playback.
+    pub op: CommandOp;
+}
+
+/// Reusable owned queue of deferred ECS commands bound to a single world identifier.
+pub struct Commands {
+    owner_world_id: u64;
+    next_ordinal: u64;
+    phase_index: u32;
+    barrier_index: u32;
+    system_ordinal: u32;
+    partition_id: u32;
+    entries: ArrayList<CommandEntry>;
+}
+
+/// Creates an empty deferred command buffer bound to `world_id`.
+pub fn Commands.new(world_id: u64): Self {
+    return Commands {
+        owner_world_id: world_id,
+        next_ordinal: 0,
+        phase_index: 0,
+        barrier_index: 0,
+        system_ordinal: 0,
+        partition_id: 0,
+        entries: ArrayList<CommandEntry>.new(),
+    };
+}
+
+/// Returns the world identifier this command buffer is bound to.
+pub fn Commands.world_id(self: &Self): u64 {
+    return self.owner_world_id;
+}
+
+/// Returns the number of pending commands currently queued.
+pub fn Commands.len(self: &Self): usize {
+    return self.entries.len();
+}
+
+/// Returns `true` when no commands are currently queued.
+pub fn Commands.is_empty(self: &Self): bool {
+    return self.entries.is_empty();
+}
+
+/// Updates the schedule context stamped onto subsequently enqueued commands.
+pub fn Commands.set_context(
+    self: &mut Self,
+    phase_index: u32,
+    barrier_index: u32,
+    system_ordinal: u32,
+    partition_id: u32,
+) {
+    self.phase_index = phase_index;
+    self.barrier_index = barrier_index;
+    self.system_ordinal = system_ordinal;
+    self.partition_id = partition_id;
+}
+
+fn Commands.push_entry(self: &mut Self, op: CommandOp) fails EcsError {
+    if (self.next_ordinal == MAX_ORDINAL) {
+        return err(EcsError.capacity_overflow);
+    }
+    let entry = CommandEntry {
+        ordinal: self.next_ordinal,
+        phase_index: self.phase_index,
+        barrier_index: self.barrier_index,
+        system_ordinal: self.system_ordinal,
+        partition_id: self.partition_id,
+        op: move op,
+    };
+    match self.entries.try_push(move entry) {
+        ok() => {
+            self.next_ordinal = self.next_ordinal + 1;
+            return ok();
+        }
+        err(e) => {
+            return err(map_alloc_error(e));
+        }
+    }
+}
+
+/// Enqueues a deferred entity destruction command for `entity`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Target `entity` belongs to a different world identifier.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Command ordinal or queue layout exceeded representable bounds.
+/// @fails out_of_memory Backing queue allocation failed to grow.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Commands.destroy(self: &mut Self, entity: Entity) fails EcsError {
+    if (entity.world_id() != self.owner_world_id) {
+        return err(EcsError.wrong_world);
+    }
+    return self.push_entry(CommandOp.destroy { entity: entity });
+}
+
+/// Enqueues a deferred command attaching zero-sized tag component `T` to `entity`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Target `entity` belongs to a different world identifier.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Component type `T` is non-zero-sized and cannot be stored as a tag.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Command ordinal or queue layout exceeded representable bounds.
+/// @fails out_of_memory Backing queue allocation failed to grow.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Commands.add_tag<T: Owned>(self: &mut Self, entity: Entity) fails EcsError {
+    if (entity.world_id() != self.owner_world_id) {
+        return err(EcsError.wrong_world);
+    }
+    if (mem::size_of<T>() != 0) {
+        return err(EcsError.unsupported_storage);
+    }
+    return self.push_entry(
+        CommandOp.add_tag {
+            entity: entity,
+            type_id: reflect::type_id<T>(),
+            register_fn: register_tag_erased<T>,
+        }
+    );
+}
+
+/// Enqueues a deferred command removing component or tag type `T` from `entity`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Target `entity` belongs to a different world identifier.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Command ordinal or queue layout exceeded representable bounds.
+/// @fails out_of_memory Backing queue allocation failed to grow.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Commands.remove<T: Owned>(self: &mut Self, entity: Entity) fails EcsError {
+    if (entity.world_id() != self.owner_world_id) {
+        return err(EcsError.wrong_world);
+    }
+    return self.push_entry(
+        CommandOp.remove_component { entity: entity, type_id: reflect::type_id<T>() }
+    );
+}
+
+/// Enqueues a deferred command adding dense data component `T` with `value` to `entity`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Target `entity` belongs to a different world identifier.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Command ordinal or queue layout exceeded representable bounds.
+/// @fails out_of_memory Backing queue allocation failed to grow.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Commands.add<T: Owned>(self: &mut Self, entity: Entity, value: T) fails EcsError {
+    if (entity.world_id() != self.owner_world_id) {
+        return err(EcsError.wrong_world);
+    }
+    return self.push_entry(
+        CommandOp.add_component {
+            entity: entity,
+            type_id: reflect::type_id<T>(),
+            register_fn: register_data_erased<T>,
+            payload: Any.new<T>(move value),
+        }
+    );
+}
+
+/// Enqueues a deferred command replacing existing component `T` on `entity` with `value`.
+/// @fails invalid_entity Never emitted by this operation.
+/// @fails wrong_world Target `entity` belongs to a different world identifier.
+/// @fails component_absent Never emitted by this operation.
+/// @fails component_duplicate Never emitted by this operation.
+/// @fails unsupported_storage Never emitted by this operation.
+/// @fails conflicting_access Never emitted by this operation.
+/// @fails invalid_plan Never emitted by this operation.
+/// @fails missing_resource Never emitted by this operation.
+/// @fails duplicate_resource Never emitted by this operation.
+/// @fails stale_command Never emitted by this operation.
+/// @fails invalid_phase Never emitted by this operation.
+/// @fails dependency_cycle Never emitted by this operation.
+/// @fails unknown_system Never emitted by this operation.
+/// @fails missing_barrier Never emitted by this operation.
+/// @fails capacity_overflow Command ordinal or queue layout exceeded representable bounds.
+/// @fails out_of_memory Backing queue allocation failed to grow.
+/// @fails internal_invariant Never emitted by this operation.
+pub fn Commands.replace<T: Owned>(self: &mut Self, entity: Entity, value: T) fails EcsError {
+    if (entity.world_id() != self.owner_world_id) {
+        return err(EcsError.wrong_world);
+    }
+    return self.push_entry(
+        CommandOp.replace_component {
+            entity: entity,
+            type_id: reflect::type_id<T>(),
+            payload: Any.new<T>(move value),
+        }
+    );
+}
+
+/// Drops all pending commands and their payloads while retaining allocated queue capacity.
+pub fn Commands.clear(self: &mut Self) {
+    self.entries.clear();
+}
+
+/// Swaps out and returns all pending entries, leaving this buffer empty for reuse.
+pub fn Commands.take_entries(self: &mut Self): ArrayList<CommandEntry> {
+    var empty = ArrayList<CommandEntry>.new();
+    mem::swap(&mut self.entries, &mut empty);
+    return empty;
+}
+
+struct CmdPos {
+    x: f32;
+    y: f32;
+}
+
+struct CmdTag {}
+
+struct CmdTracked {
+    value: i32;
+    drops: Shared<Cell<usize>>;
+}
+
+CmdTracked impl not Copy;
+
+drop fn CmdTracked(self: &mut CmdTracked) {
+    let cur = self.drops.get().get();
+    self.drops.get().set(cur + 1);
+}
+
+fn spawn_test_entity(dir: &mut EntityDirectory, row: u32): Entity {
+    match dir.try_insert(Location { archetype_id: 0, block_id: 0, row: row }) {
+        ok(e) => {
+            return e;
+        }
+        err(_) => {
+            assert(false, "failed to allocate test entity");
+            return mem::zeroed<Entity>();
+        }
+    }
+}
+
+fn expect_cmd_ok(res: Result<void, EcsError>) {
+    match res {
+        ok() => {}
+        err(_) => {
+            assert(false, "expected command enqueue to succeed");
+        }
+    }
+}
+
+test "commands enqueue order, context stamping, and take_entries" {
+    var dir = EntityDirectory.new();
+    let e1 = spawn_test_entity(&mut dir, 0);
+    let e2 = spawn_test_entity(&mut dir, 1);
+
+    var cmds = Commands.new(dir.world_id());
+    assert(cmds.world_id() == dir.world_id());
+    assert(cmds.is_empty());
+    assert(cmds.len() == 0);
+
+    cmds.set_context(1, 2, 3, 4);
+    expect_cmd_ok(cmds.destroy(e1));
+
+    cmds.set_context(5, 6, 7, 8);
+    expect_cmd_ok(cmds.add_tag<CmdTag>(e2));
+    expect_cmd_ok(cmds.remove<CmdPos>(e2));
+    expect_cmd_ok(cmds.add<CmdPos>(e2, CmdPos { x: 1.5, y: 2.5 }));
+    expect_cmd_ok(cmds.replace<CmdPos>(e2, CmdPos { x: 9.0, y: 10.0 }));
+
+    assert(cmds.len() == 5);
+    assert(!cmds.is_empty());
+
+    var taken = cmds.take_entries();
+    assert(cmds.is_empty());
+    assert(cmds.len() == 0);
+    assert(taken.len() == 5);
+
+    var prev: u64 = 0;
+    var i: usize = 0;
+    while (i < taken.len()) {
+        let ord = taken[i].ordinal;
+        if (i == 0) {
+            assert(ord == 0);
+        } else {
+            assert(ord > prev);
+        }
+        prev = ord;
+        i = i + 1;
+    }
+
+    assert(taken[0].phase_index == 1);
+    assert(taken[0].barrier_index == 2);
+    assert(taken[0].system_ordinal == 3);
+    assert(taken[0].partition_id == 4);
+    match &taken[0].op {
+        .destroy { entity } => {
+            assert(*entity == e1);
+        }
+        _ => {
+            assert(false, "expected destroy op at index 0");
+        }
+    }
+
+    var reg = TypeRegistry.new();
+    var j: usize = 1;
+    while (j < 5) {
+        assert(taken[j].phase_index == 5);
+        assert(taken[j].barrier_index == 6);
+        assert(taken[j].system_ordinal == 7);
+        assert(taken[j].partition_id == 8);
+        j = j + 1;
+    }
+
+    match &taken[1].op {
+        .add_tag { entity, type_id, register_fn } => {
+            assert(*entity == e2);
+            assert(*type_id == reflect::type_id<CmdTag>());
+            let rf = *register_fn;
+            match rf(&mut reg) {
+                ok(id) => {
+                    if let found = reg.lookup<CmdTag>() {
+                        assert(found == id);
+                    } else {
+                        assert(false, "missing CmdTag lookup after register_fn");
+                    }
+                }
+                err(_) => {
+                    assert(false, "tag register_fn failed");
+                }
+            }
+        }
+        _ => {
+            assert(false, "expected add_tag op at index 1");
+        }
+    }
+
+    match &taken[2].op {
+        .remove_component { entity, type_id } => {
+            assert(*entity == e2);
+            assert(*type_id == reflect::type_id<CmdPos>());
+        }
+        _ => {
+            assert(false, "expected remove_component op at index 2");
+        }
+    }
+
+    match &taken[3].op {
+        .add_component { entity, type_id, register_fn, payload } => {
+            assert(*entity == e2);
+            assert(*type_id == reflect::type_id<CmdPos>());
+            let rf = *register_fn;
+            match rf(&mut reg) {
+                ok(id) => {
+                    if let found = reg.lookup<CmdPos>() {
+                        assert(found == id);
+                    } else {
+                        assert(false, "missing CmdPos lookup after register_fn");
+                    }
+                }
+                err(_) => {
+                    assert(false, "data register_fn failed");
+                }
+            }
+            if let pos = payload.downcast_ref<CmdPos>() {
+                assert(pos.x == 1.5);
+                assert(pos.y == 2.5);
+            } else {
+                assert(false, "add_component payload type mismatch");
+            }
+        }
+        _ => {
+            assert(false, "expected add_component op at index 3");
+        }
+    }
+
+    match &taken[4].op {
+        .replace_component { entity, type_id, payload } => {
+            assert(*entity == e2);
+            assert(*type_id == reflect::type_id<CmdPos>());
+            if let pos = payload.downcast_ref<CmdPos>() {
+                assert(pos.x == 9.0);
+                assert(pos.y == 10.0);
+            } else {
+                assert(false, "replace_component payload type mismatch");
+            }
+        }
+        _ => {
+            assert(false, "expected replace_component op at index 4");
+        }
+    }
+}
+
+test "dropping unapplied commands drops every non-copy payload once" {
+    var dir = EntityDirectory.new();
+    let e = spawn_test_entity(&mut dir, 0);
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+
+    {
+        var cmds = Commands.new(dir.world_id());
+        expect_cmd_ok(
+            cmds.add<CmdTracked>(e, CmdTracked { value: 1, drops: drops.clone() })
+        );
+        expect_cmd_ok(
+            cmds.replace<CmdTracked>(e, CmdTracked { value: 2, drops: drops.clone() })
+        );
+        expect_cmd_ok(
+            cmds.add<CmdTracked>(e, CmdTracked { value: 3, drops: drops.clone() })
+        );
+        assert(cmds.len() == 3);
+        assert(drops.get().get() == 0);
+    }
+
+    assert(drops.get().get() == 3);
+}
+
+test "clear drops pending payloads once, resets len, and keeps capacity" {
+    var dir = EntityDirectory.new();
+    let e = spawn_test_entity(&mut dir, 0);
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+    var cmds = Commands.new(dir.world_id());
+
+    expect_cmd_ok(
+        cmds.add<CmdTracked>(e, CmdTracked { value: 10, drops: drops.clone() })
+    );
+    expect_cmd_ok(
+        cmds.replace<CmdTracked>(e, CmdTracked { value: 20, drops: drops.clone() })
+    );
+    expect_cmd_ok(cmds.destroy(e));
+    let cap_before = cmds.entries.capacity();
+    assert(cap_before >= 3);
+    assert(cmds.len() == 3);
+    assert(drops.get().get() == 0);
+
+    cmds.clear();
+    assert(cmds.len() == 0);
+    assert(cmds.is_empty());
+    assert(cmds.entries.capacity() == cap_before);
+    assert(drops.get().get() == 2);
+
+    cmds.clear();
+    assert(drops.get().get() == 2);
+}
+
+test "commands reject wrong_world and non-zst add_tag without leaking payload" {
+    var dir_a = EntityDirectory.new();
+    var dir_b = EntityDirectory.new();
+    let e_a = spawn_test_entity(&mut dir_a, 0);
+    let e_b = spawn_test_entity(&mut dir_b, 0);
+    let drops = Shared<Cell<usize>>.new(Cell.new(0));
+
+    var cmds = Commands.new(dir_a.world_id());
+    match cmds.destroy(e_b) {
+        ok() => {
+            assert(false, "wrong_world destroy must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.wrong_world);
+        }
+    }
+    match cmds.add<CmdTracked>(e_b, CmdTracked { value: 7, drops: drops.clone() }) {
+        ok() => {
+            assert(false, "wrong_world add must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.wrong_world);
+        }
+    }
+    assert(drops.get().get() == 1);
+
+    match cmds.add_tag<CmdPos>(e_a) {
+        ok() => {
+            assert(false, "non-ZST add_tag must fail");
+        }
+        err(e) => {
+            assert(e == EcsError.unsupported_storage);
+        }
+    }
+    assert(cmds.is_empty());
+}
