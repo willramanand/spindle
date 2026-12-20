@@ -3,6 +3,7 @@ module storage::column;
 
 import error::EcsError;
 import std::any::Any;
+import std::atomic::Atomic;
 import std::collection::ArrayList;
 import std::memory::core::AllocError;
 
@@ -277,18 +278,21 @@ pub fn column_slice_mut<T: Owned>(col: &mut Any): SliceMut<T>? {
     return null;
 }
 
+static COL_DROPS_BASIC: Atomic<usize> = Atomic.new(0);
+static COL_DROPS_ERRORS: Atomic<usize> = Atomic.new(0);
+
 struct DropItem {
     id: u32;
-    drops: usize*;
+    slot: u8;
 }
 
 DropItem impl not Copy;
 
 drop fn DropItem(self: &mut DropItem) {
-    /// SAFETY(raw-rw): test owns the pointed-to counter for the full lifetime of `DropItem`.
-    unsafe {
-        let count = (*self.drops) + 1;
-        self.drops.write(count);
+    if (self.slot == 0) {
+        COL_DROPS_BASIC.fetch_add_wrapping_explicit(1, .relaxed);
+    } else {
+        COL_DROPS_ERRORS.fetch_add_wrapping_explicit(1, .relaxed);
     }
 }
 
@@ -452,7 +456,7 @@ test "column ops mismatch and bounds leave columns untouched" {
 }
 
 test "column ops non-copy drop counts" {
-    var drops: usize = 0;
+    let base = COL_DROPS_BASIC.load();
     let ops = make_column_ops<DropItem>();
     {
         var src = match (ops.create)(4) {
@@ -471,65 +475,57 @@ test "column ops non-copy drop counts" {
         };
 
         assert(
-            is_ok_ecs(
-                push_typed<DropItem>(&mut src, DropItem { id: 1, drops: &raw mut drops })
-            )
+            is_ok_ecs(push_typed<DropItem>(&mut src, DropItem { id: 1, slot: 0 }))
         );
         assert(
-            is_ok_ecs(
-                push_typed<DropItem>(&mut src, DropItem { id: 2, drops: &raw mut drops })
-            )
+            is_ok_ecs(push_typed<DropItem>(&mut src, DropItem { id: 2, slot: 0 }))
         );
         assert(
             is_ok_ecs(
                 (ops.push_any)(
                     &mut src,
-                    Any.new<DropItem>(DropItem { id: 3, drops: &raw mut drops })
+                    Any.new<DropItem>(DropItem { id: 3, slot: 0 })
                 )
             )
         );
-        assert(drops == 0);
+        assert(COL_DROPS_BASIC.load() - base == 0);
 
         // Transfer must move without dropping.
         assert((ops.transfer_row)(&mut src, &mut dst, 0));
-        assert(drops == 0);
+        assert(COL_DROPS_BASIC.load() - base == 0);
         assert((ops.len)(&src) == 2);
         assert((ops.len)(&dst) == 1);
 
         // Replace drops the overwritten value exactly once.
         assert(
             is_ok_ecs(
-                replace_typed<DropItem>(
-                    &mut src,
-                    0,
-                    DropItem { id: 30, drops: &raw mut drops }
-                )
+                replace_typed<DropItem>(&mut src, 0, DropItem { id: 30, slot: 0 })
             )
         );
-        assert(drops == 1);
+        assert(COL_DROPS_BASIC.load() - base == 1);
 
         assert(
             is_ok_ecs(
                 (ops.replace_any)(
                     &mut src,
                     1,
-                    Any.new<DropItem>(DropItem { id: 20, drops: &raw mut drops })
+                    Any.new<DropItem>(DropItem { id: 20, slot: 0 })
                 )
             )
         );
-        assert(drops == 2);
+        assert(COL_DROPS_BASIC.load() - base == 2);
 
         // swap_remove_drop drops exactly once.
         assert((ops.swap_remove_drop)(&mut src, 0));
-        assert(drops == 3);
+        assert(COL_DROPS_BASIC.load() - base == 3);
 
         // Remaining: 1 in src, 1 in dst.
     }
-    assert(drops == 5);
+    assert(COL_DROPS_BASIC.load() - base == 5);
 }
 
 test "column ops non-copy error paths drop once" {
-    var drops: usize = 0;
+    let base = COL_DROPS_ERRORS.load();
     let i32_ops = make_column_ops<i32>();
     let drop_ops = make_column_ops<DropItem>();
     let tag_ops = make_tag_ops();
@@ -546,7 +542,7 @@ test "column ops non-copy error paths drop once" {
     // push_any type mismatch drops rejected value once.
     match (i32_ops.push_any)(
         &mut i32_col,
-        Any.new<DropItem>(DropItem { id: 1, drops: &raw mut drops })
+        Any.new<DropItem>(DropItem { id: 1, slot: 1 })
     ) {
         ok() => {
             assert(false, "expected mismatch on push_any");
@@ -555,13 +551,13 @@ test "column ops non-copy error paths drop once" {
             assert(e == EcsError.unsupported_storage);
         }
     }
-    assert(drops == 1);
+    assert(COL_DROPS_ERRORS.load() - base == 1);
 
     // replace_any type mismatch drops rejected value once and preserves row.
     match (i32_ops.replace_any)(
         &mut i32_col,
         0,
-        Any.new<DropItem>(DropItem { id: 2, drops: &raw mut drops })
+        Any.new<DropItem>(DropItem { id: 2, slot: 1 })
     ) {
         ok() => {
             assert(false, "expected mismatch on replace_any");
@@ -570,7 +566,7 @@ test "column ops non-copy error paths drop once" {
             assert(e == EcsError.unsupported_storage);
         }
     }
-    assert(drops == 2);
+    assert(COL_DROPS_ERRORS.load() - base == 2);
     if let sv = column_slice<i32>(&i32_col) {
         assert(sv[0] == 42);
     } else {
@@ -587,7 +583,7 @@ test "column ops non-copy error paths drop once" {
     };
     match (drop_ops.push_any)(
         &mut full_col,
-        Any.new<DropItem>(DropItem { id: 3, drops: &raw mut drops })
+        Any.new<DropItem>(DropItem { id: 3, slot: 1 })
     ) {
         ok() => {
             assert(false, "expected capacity overflow on push_any");
@@ -596,7 +592,7 @@ test "column ops non-copy error paths drop once" {
             assert(e == EcsError.capacity_overflow);
         }
     }
-    assert(drops == 3);
+    assert(COL_DROPS_ERRORS.load() - base == 3);
 
     // replace_any OOB drops rejected value once and leaves existing element live.
     {
@@ -608,17 +604,12 @@ test "column ops non-copy error paths drop once" {
             }
         };
         assert(
-            is_ok_ecs(
-                push_typed<DropItem>(
-                    &mut live_col,
-                    DropItem { id: 4, drops: &raw mut drops }
-                )
-            )
+            is_ok_ecs(push_typed<DropItem>(&mut live_col, DropItem { id: 4, slot: 1 }))
         );
         match (drop_ops.replace_any)(
             &mut live_col,
             5,
-            Any.new<DropItem>(DropItem { id: 5, drops: &raw mut drops })
+            Any.new<DropItem>(DropItem { id: 5, slot: 1 })
         ) {
             ok() => {
                 assert(false, "expected OOB on replace_any");
@@ -627,10 +618,10 @@ test "column ops non-copy error paths drop once" {
                 assert(e == EcsError.capacity_overflow);
             }
         }
-        assert(drops == 4);
+        assert(COL_DROPS_ERRORS.load() - base == 4);
         assert((drop_ops.len)(&live_col) == 1);
     }
-    assert(drops == 5);
+    assert(COL_DROPS_ERRORS.load() - base == 5);
 
     // Tag ops reject push_any/replace_any and drop payload once.
     var tag_col = match (tag_ops.create)(4) {
@@ -642,7 +633,7 @@ test "column ops non-copy error paths drop once" {
     };
     match (tag_ops.push_any)(
         &mut tag_col,
-        Any.new<DropItem>(DropItem { id: 6, drops: &raw mut drops })
+        Any.new<DropItem>(DropItem { id: 6, slot: 1 })
     ) {
         ok() => {
             assert(false, "expected tag push_any failure");
@@ -651,11 +642,11 @@ test "column ops non-copy error paths drop once" {
             assert(e == EcsError.unsupported_storage);
         }
     }
-    assert(drops == 6);
+    assert(COL_DROPS_ERRORS.load() - base == 6);
     match (tag_ops.replace_any)(
         &mut tag_col,
         0,
-        Any.new<DropItem>(DropItem { id: 7, drops: &raw mut drops })
+        Any.new<DropItem>(DropItem { id: 7, slot: 1 })
     ) {
         ok() => {
             assert(false, "expected tag replace_any failure");
@@ -664,7 +655,7 @@ test "column ops non-copy error paths drop once" {
             assert(e == EcsError.unsupported_storage);
         }
     }
-    assert(drops == 7);
+    assert(COL_DROPS_ERRORS.load() - base == 7);
 }
 
 test "tag ops are safe no-ops" {

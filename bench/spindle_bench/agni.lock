@@ -1,0 +1,23 @@
+format_version = 3
+root = 'p_9fa227c8a6cd8ac04246ca78769bd8a1'
+
+[[packages]]
+declaration = '9c2b1165cfadb9a48a9f0fa5a730b28b'
+id = 'p_5b6edeba528799621b424c53ef40bbfb'
+name = 'spindle'
+path = '../..'
+source = 'path'
+version = '0.1.0'
+
+    [packages.dependencies]
+
+[[packages]]
+declaration = '6b92e7c40abdd4dc4ace96efdabdfde9'
+id = 'p_9fa227c8a6cd8ac04246ca78769bd8a1'
+name = 'spindle_bench'
+path = '.'
+source = 'path'
+version = '0.1.0'
+
+    [packages.dependencies]
+    spindle = 'p_5b6edeba528799621b424c53ef40bbfb'

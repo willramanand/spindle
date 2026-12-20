@@ -1,0 +1,23 @@
+format_version = 3
+root = 'p_d3256504da742a508f0c3e8354fed139'
+
+[[packages]]
+declaration = '9c2b1165cfadb9a48a9f0fa5a730b28b'
+id = 'p_5b6edeba528799621b424c53ef40bbfb'
+name = 'spindle'
+path = '../..'
+source = 'path'
+version = '0.1.0'
+
+    [packages.dependencies]
+
+[[packages]]
+declaration = '190612685b9fe7b4ca31afe06e20a7b1'
+id = 'p_d3256504da742a508f0c3e8354fed139'
+name = 'getting_started'
+path = '.'
+source = 'path'
+version = '0.1.0'
+
+    [packages.dependencies]
+    spindle = 'p_5b6edeba528799621b424c53ef40bbfb'

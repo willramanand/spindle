@@ -1,0 +1,1615 @@
+/// Spindle ECS benchmark suite covering all §12.1 workloads.
+module spindle_bench;
+
+import spindle::{
+    Commands,
+    EcsError,
+    Entity,
+    EntityBundle,
+    PhaseId,
+    PreparedQuery,
+    Schedule,
+    SystemDecl,
+    SystemId,
+    World,
+    WorldCounters,
+    column_slice,
+    refresh_plan,
+};
+import std::collection::ArrayList;
+import std::hint;
+import std::io;
+import std::math;
+import std::memory::core as mem;
+import std::process;
+import std::random::splitmix::SplitMix64;
+import std::string::{String, StringView};
+import std::time::Instant;
+
+/// Fixed deterministic PRNG seed shared across all dense baselines.
+const SEED: u64 = 0x5EED_C0DE;
+
+/// Fixed integration timestep.
+const DT: f32 = 0.5;
+
+/// Entities per manual 32 KiB SoA block (1365 * (12 + 12) = 32760 bytes).
+const BLOCK_ROWS: usize = 1365;
+
+/// Number of untimed warmup iterations before each measurement.
+const WARMUP_STEPS: usize = 5;
+
+/// Number of timed samples collected per measurement.
+const SAMPLE_COUNT: usize = 30;
+
+/// Small dense iteration entity count.
+const N_SMALL: usize = 1000;
+
+/// Large dense iteration entity count.
+const N_LARGE: usize = 100000;
+
+/// Standard entity count for fragmentation, churn, and lookup workloads.
+const N_MEDIUM: usize = 10000;
+
+/// 16 KiB block byte target.
+const BLOCK_16K: usize = 16384;
+
+/// 32 KiB block byte target.
+const BLOCK_32K: usize = 32768;
+
+/// 64 KiB block byte target.
+const BLOCK_64K: usize = 65536;
+
+/// Dense 3D position component (12 bytes).
+struct Position {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+/// Dense 3D velocity component (12 bytes).
+struct Velocity {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+/// Tag component toggling structural migration in Workload 3.
+struct Frozen {}
+
+/// Fragmentation tag bit 0.
+struct Tag0 {}
+
+/// Fragmentation tag bit 1.
+struct Tag1 {}
+
+/// Fragmentation tag bit 2.
+struct Tag2 {}
+
+/// Fragmentation tag bit 3.
+struct Tag3 {}
+
+/// Fragmentation tag bit 4.
+struct Tag4 {}
+
+/// Fragmentation tag bit 5.
+struct Tag5 {}
+
+/// Fragmentation tag bit 6.
+struct Tag6 {}
+
+/// Contiguous direct Structure-of-Arrays storage.
+struct DirectSoA {
+    positions: ArrayList<Position>;
+    velocities: ArrayList<Velocity>;
+}
+
+/// Single ~32 KiB Structure-of-Arrays block.
+struct SoABlock {
+    positions: ArrayList<Position>;
+    velocities: ArrayList<Velocity>;
+}
+
+/// Chunked/blocked Structure-of-Arrays storage.
+struct BlockedSoA {
+    blocks: ArrayList<SoABlock>;
+}
+
+/// Timing summary statistics for one benchmark run.
+struct BenchStats {
+    median_ns_per_unit: f64;
+    p95_ns_per_unit: f64;
+    median_total_ns: f64;
+    p95_total_ns: f64;
+    checksum: u64;
+}
+
+/// Returns a deterministic `f32` in `[-1.0, 1.0)` derived from `rng`.
+fn next_unit_signed(rng: &mut SplitMix64): f32 {
+    let mantissa = (rng.next_u64() >> 40) as f32;
+    let unit = mantissa / 16777216.0;
+    return unit * 2.0 - 1.0;
+}
+
+/// Mixes one `u32` word into a running FNV-1a 64-bit hash.
+fn hash_u32(hash: u64, word: u32): u64 {
+    return (hash ^ (word as u64)) *% 0x100_0000_01B3;
+}
+
+/// Extracts elapsed nanoseconds from an `Instant`, returning 0 on overflow.
+fn elapsed_nanos(start: Instant): u64 {
+    if let ns = start.elapsed().as_nanos() {
+        return ns;
+    }
+    return 0;
+}
+
+/// Sorts sample durations ascending using insertion sort.
+fn sort_samples(samples: &mut u64[30]) {
+    var i: usize = 1;
+    while (i < SAMPLE_COUNT) {
+        let key = samples[i];
+        var j = i;
+        while (j > 0 && samples[j - 1] > key) {
+            samples[j] = samples[j - 1];
+            j -= 1;
+        }
+        samples[j] = key;
+        i += 1;
+    }
+}
+
+/// Summarizes 30 raw nanosecond samples into median and p95 total and per-unit costs.
+fn summarize(samples: &mut u64[30], units: usize, checksum: u64): BenchStats {
+    sort_samples(samples);
+    let median_ns = ((samples[14] + samples[15]) as f64) / 2.0;
+    let p95_ns = samples[28] as f64;
+    let denom = if (units > 0) { units as f64 } else { 1.0 };
+    return BenchStats {
+        median_ns_per_unit: median_ns / denom,
+        p95_ns_per_unit: p95_ns / denom,
+        median_total_ns: median_ns,
+        p95_total_ns: p95_ns,
+        checksum: checksum,
+    };
+}
+
+/// Computes percent overhead relative to a baseline median.
+fn overhead_pct(median: f64, baseline: f64): f64 {
+    if (baseline <= 0.0) {
+        return 0.0;
+    }
+    return 100.0 * (median / baseline - 1.0);
+}
+
+/// Unwraps a void `Result` or exits non-zero.
+fn must_ok(res: Result<void, EcsError>, _msg: StringView) {
+    match res {
+        ok() => {}
+        err(_) => {
+            assert(false, "unexpected EcsError in void call");
+        }
+    }
+}
+
+/// Unwraps an `Entity` `Result` or exits non-zero.
+fn must_entity(res: Result<Entity, EcsError>, _msg: StringView): Entity {
+    match res {
+        ok(e) => {
+            return e;
+        }
+        err(_) => {
+            assert(false, "unexpected EcsError in entity call");
+            return mem::zeroed<Entity>();
+        }
+    }
+}
+
+/// Unwraps a `PreparedQuery` `Result` or exits non-zero.
+fn must_plan(res: Result<PreparedQuery, EcsError>, _msg: StringView): PreparedQuery {
+    match move res {
+        ok(p) => {
+            return p;
+        }
+        err(_) => {
+            process::exit(2);
+        }
+    }
+}
+
+/// Unwraps a `PhaseId` `Result` or exits non-zero.
+fn must_phase(res: Result<PhaseId, EcsError>, _msg: StringView): PhaseId {
+    match res {
+        ok(id) => {
+            return id;
+        }
+        err(_) => {
+            assert(false, "unexpected EcsError in add_phase");
+            return PhaseId { raw: 0 };
+        }
+    }
+}
+
+/// Unwraps a `SystemId` `Result` or exits non-zero.
+fn must_system(res: Result<SystemId, EcsError>, _msg: StringView): SystemId {
+    match res {
+        ok(id) => {
+            return id;
+        }
+        err(_) => {
+            assert(false, "unexpected EcsError in add_system");
+            return SystemId { raw: 0 };
+        }
+    }
+}
+
+/// Builds a deterministic direct SoA fixture of `n` entities.
+fn build_direct(n: usize): DirectSoA {
+    var rng = SplitMix64.new(SEED);
+    var positions = ArrayList<Position>.with_capacity(n);
+    var velocities = ArrayList<Velocity>.with_capacity(n);
+    var i: usize = 0;
+    while (i < n) {
+        let p = Position {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        let v = Velocity {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        positions.push_within_capacity(p);
+        velocities.push_within_capacity(v);
+        i += 1;
+    }
+    return DirectSoA { positions: move positions, velocities: move velocities };
+}
+
+/// Builds one ~32 KiB SoA block holding `rows` entities from `rng`.
+fn build_block(rng: &mut SplitMix64, rows: usize): SoABlock {
+    var positions = ArrayList<Position>.with_capacity(rows);
+    var velocities = ArrayList<Velocity>.with_capacity(rows);
+    var i: usize = 0;
+    while (i < rows) {
+        let p = Position {
+            x: next_unit_signed(rng),
+            y: next_unit_signed(rng),
+            z: next_unit_signed(rng),
+        };
+        let v = Velocity {
+            x: next_unit_signed(rng),
+            y: next_unit_signed(rng),
+            z: next_unit_signed(rng),
+        };
+        positions.push_within_capacity(p);
+        velocities.push_within_capacity(v);
+        i += 1;
+    }
+    return SoABlock { positions: move positions, velocities: move velocities };
+}
+
+/// Builds a deterministic 32 KiB blocked SoA fixture of `n` entities.
+fn build_blocked(n: usize): BlockedSoA {
+    var rng = SplitMix64.new(SEED);
+    let block_count = (n + BLOCK_ROWS - 1) / BLOCK_ROWS;
+    var blocks = ArrayList<SoABlock>.with_capacity(block_count);
+    var remaining = n;
+    while (remaining > 0) {
+        var rows = remaining;
+        if (rows > BLOCK_ROWS) {
+            rows = BLOCK_ROWS;
+        }
+        blocks.push_within_capacity(build_block(&mut rng, rows));
+        remaining -= rows;
+    }
+    return BlockedSoA { blocks: move blocks };
+}
+
+/// Populates `world` with `n` dense `(Position, Velocity)` entities from `SEED`.
+fn populate_dense_world(world: &mut World, n: usize): Entity {
+    var rng = SplitMix64.new(SEED);
+    var first = mem::zeroed<Entity>();
+    var i: usize = 0;
+    while (i < n) {
+        let p = Position {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        let v = Velocity {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        let e = must_entity(world.create_pair(p, v), "create_pair failed");
+        if (i == 0) {
+            first = e;
+        }
+        i += 1;
+    }
+    return first;
+}
+
+/// Populates `world` with `n` entities spread across `archetypes` tag combinations (1..=128).
+fn populate_fragmented_world(world: &mut World, n: usize, archetypes: usize): Entity {
+    var rng = SplitMix64.new(SEED);
+    var first = mem::zeroed<Entity>();
+    var i: usize = 0;
+    while (i < n) {
+        let p = Position {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        let v = Velocity {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        let mask = i % archetypes;
+        var bundle = EntityBundle.new();
+        must_ok(bundle.with(p), "bundle.with Position");
+        must_ok(bundle.with(v), "bundle.with Velocity");
+        if ((mask & 1) != 0) {
+            must_ok(bundle.with_tag<Tag0>(), "bundle.with_tag Tag0");
+        }
+        if ((mask & 2) != 0) {
+            must_ok(bundle.with_tag<Tag1>(), "bundle.with_tag Tag1");
+        }
+        if ((mask & 4) != 0) {
+            must_ok(bundle.with_tag<Tag2>(), "bundle.with_tag Tag2");
+        }
+        if ((mask & 8) != 0) {
+            must_ok(bundle.with_tag<Tag3>(), "bundle.with_tag Tag3");
+        }
+        if ((mask & 16) != 0) {
+            must_ok(bundle.with_tag<Tag4>(), "bundle.with_tag Tag4");
+        }
+        if ((mask & 32) != 0) {
+            must_ok(bundle.with_tag<Tag5>(), "bundle.with_tag Tag5");
+        }
+        if ((mask & 64) != 0) {
+            must_ok(bundle.with_tag<Tag6>(), "bundle.with_tag Tag6");
+        }
+        let e = must_entity(world.create_bundle(&mut bundle), "create_bundle failed");
+        if (i == 0) {
+            first = e;
+        }
+        i += 1;
+    }
+    return first;
+}
+
+/// Integrates all positions in a direct SoA layout.
+fn step_direct(soa: &mut DirectSoA, dt: f32) {
+    let len = soa.positions.len();
+    var i: usize = 0;
+    while (i < len) {
+        let v = soa.velocities[i];
+        let p = &mut soa.positions[i];
+        p.x += v.x * dt;
+        p.y += v.y * dt;
+        p.z += v.z * dt;
+        i += 1;
+    }
+}
+
+/// Integrates all positions in a blocked SoA layout.
+fn step_blocked(soa: &mut BlockedSoA, dt: f32) {
+    let num_blocks = soa.blocks.len();
+    var b: usize = 0;
+    while (b < num_blocks) {
+        let block = &mut soa.blocks[b];
+        let len = block.positions.len();
+        var i: usize = 0;
+        while (i < len) {
+            let v = block.velocities[i];
+            let p = &mut block.positions[i];
+            p.x += v.x * dt;
+            p.y += v.y * dt;
+            p.z += v.z * dt;
+            i += 1;
+        }
+        b += 1;
+    }
+}
+
+/// Batch kernel integrating contiguous `(Position, Velocity)` slices.
+fn integrate_batch(
+    positions: SliceMut<Position>,
+    velocities: Slice<Velocity>,
+    dt: &f32
+) {
+    let d = *dt;
+    let len = positions.len();
+    var i: usize = 0;
+    while (i < len) {
+        let v = velocities[i];
+        let p = &mut positions[i];
+        p.x += v.x * d;
+        p.y += v.y * d;
+        p.z += v.z * d;
+        i += 1;
+    }
+}
+
+/// Per-entity kernel integrating a single `(Position, Velocity)` pair.
+fn integrate_each(p: &mut Position, v: &Velocity, dt: &f32) {
+    let d = *dt;
+    p.x += v.x * d;
+    p.y += v.y * d;
+    p.z += v.z * d;
+}
+
+/// No-op batch kernel used when isolating query lifecycle dispatch overhead.
+fn noop_batch(
+    _positions: SliceMut<Position>,
+    _velocities: Slice<Velocity>,
+    _dt: &f32
+) {}
+
+/// Computes a bit-exact FNV-1a checksum over direct SoA positions in entity order.
+fn checksum_direct(soa: &DirectSoA): u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325;
+    let len = soa.positions.len();
+    var i: usize = 0;
+    while (i < len) {
+        let p = soa.positions[i];
+        h = hash_u32(h, p.x.to_bits());
+        h = hash_u32(h, p.y.to_bits());
+        h = hash_u32(h, p.z.to_bits());
+        i += 1;
+    }
+    return h;
+}
+
+/// Computes a bit-exact FNV-1a checksum over blocked SoA positions in entity order.
+fn checksum_blocked(soa: &BlockedSoA): u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325;
+    let num_blocks = soa.blocks.len();
+    var b: usize = 0;
+    while (b < num_blocks) {
+        let block = &soa.blocks[b];
+        let len = block.positions.len();
+        var i: usize = 0;
+        while (i < len) {
+            let p = block.positions[i];
+            h = hash_u32(h, p.x.to_bits());
+            h = hash_u32(h, p.y.to_bits());
+            h = hash_u32(h, p.z.to_bits());
+            i += 1;
+        }
+        b += 1;
+    }
+    return h;
+}
+
+/// Reads `x` from a `Position` reference for side-effect observation.
+fn read_pos_x(p: &Position): f32 {
+    return p.x;
+}
+
+/// Accumulates FNV-1a hash of a `Position` slice obtained via `column_slice` in `checksum_world`.
+fn hash_pos_batch(positions: Slice<Position>, state: &mut u64) {
+    var h = *state;
+    let len = positions.len();
+    var i: usize = 0;
+    while (i < len) {
+        let p = positions[i];
+        h = hash_u32(h, p.x.to_bits());
+        h = hash_u32(h, p.y.to_bits());
+        h = hash_u32(h, p.z.to_bits());
+        i += 1;
+    }
+    *state = h;
+}
+
+/// Computes a bit-exact FNV-1a checksum over a Spindle `World`'s `Position` column in block order.
+fn checksum_world(world: &mut World): u64 {
+    var plan = must_plan(world.prepare_read<Position>(), "prepare_read Position");
+    var counters = WorldCounters.new();
+    must_ok(
+        refresh_plan(
+            world.world_id(),
+            world.generation(),
+            world.catalog_ref(),
+            &mut plan,
+            &mut counters,
+        ),
+        "checksum refresh",
+    );
+    var h: u64 = 0xCBF2_9CE4_8422_2325;
+    let bindings = plan.bindings();
+    var li: usize = 0;
+    while (li < bindings.len()) {
+        let binding = &bindings[li];
+        let slot = binding.column_slots[0] as usize;
+        if let arch = world.catalog_ref().get(binding.archetype_id) {
+            var bi: usize = 0;
+            while (bi < arch.blocks.len()) {
+                let blk = &arch.blocks[bi];
+                if let slice = column_slice<Position>(&blk.columns[slot]) {
+                    hash_pos_batch(slice, &mut h);
+                } else {
+                    assert(false, "Position column type mismatch");
+                }
+                bi += 1;
+            }
+        }
+        li += 1;
+    }
+    return h;
+}
+
+/// Benchmarks direct SoA integration for `n` entities.
+fn bench_direct(n: usize): BenchStats {
+    var soa = build_direct(n);
+    let dt = hint::black_box(DT);
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        step_direct(&mut soa, dt);
+        w += 1;
+    }
+    var samples: u64[30] = [0; 30];
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        step_direct(&mut soa, dt);
+        let ns = elapsed_nanos(start);
+        let _obs = hint::black_box(soa.positions[0].x);
+        samples[s] = ns;
+        s += 1;
+    }
+    let checksum = checksum_direct(&soa);
+    return summarize(&mut samples, n, checksum);
+}
+
+/// Benchmarks manual 32 KiB blocked SoA integration for `n` entities.
+fn bench_blocked(n: usize): BenchStats {
+    var soa = build_blocked(n);
+    let dt = hint::black_box(DT);
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        step_blocked(&mut soa, dt);
+        w += 1;
+    }
+    var samples: u64[30] = [0; 30];
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        step_blocked(&mut soa, dt);
+        let ns = elapsed_nanos(start);
+        let _obs = hint::black_box(soa.blocks[0].positions[0].x);
+        samples[s] = ns;
+        s += 1;
+    }
+    let checksum = checksum_blocked(&soa);
+    return summarize(&mut samples, n, checksum);
+}
+
+/// Function pointer type for dense batch integration kernels.
+type BatchKernel = fn(SliceMut<Position>, Slice<Velocity>, &f32);
+
+/// Function pointer type for dense per-entity integration kernels.
+type EachKernel = fn(&mut Position, &Velocity, &f32);
+
+/// Benchmarks Spindle `batches_pair` or `each_pair` on a world with `block_target` bytes.
+fn bench_spindle_dense(n: usize, block_target: usize, use_batches: bool): BenchStats {
+    var world = World.with_block_target(block_target);
+    let first = populate_dense_world(&mut world, n);
+    var plan = must_plan(
+        world.prepare_write_read<Position, Velocity>(),
+        "prepare_write_read dense",
+    );
+    let dt = hint::black_box(DT);
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        if (use_batches) {
+            must_ok(
+                world.batches_pair<
+                    Position,
+                    Velocity,
+                    f32,
+                    BatchKernel
+                >(&mut plan, &dt, integrate_batch,),
+                "batches_pair warmup"
+            );
+        } else {
+            must_ok(
+                world.each_pair<
+                    Position,
+                    Velocity,
+                    f32,
+                    EachKernel
+                >(&mut plan, &dt, integrate_each,),
+                "each_pair warmup"
+            );
+        }
+        w += 1;
+    }
+    var samples: u64[30] = [0; 30];
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        if (use_batches) {
+            must_ok(
+                world.batches_pair<
+                    Position,
+                    Velocity,
+                    f32,
+                    BatchKernel
+                >(&mut plan, &dt, integrate_batch,),
+                "batches_pair step"
+            );
+        } else {
+            must_ok(
+                world.each_pair<
+                    Position,
+                    Velocity,
+                    f32,
+                    EachKernel
+                >(&mut plan, &dt, integrate_each,),
+                "each_pair step"
+            );
+        }
+        let ns = elapsed_nanos(start);
+        match world.read(first, read_pos_x) {
+            ok(x) => {
+                let _obs = hint::black_box(x);
+            }
+            err(_) => {
+                assert(false, "world.read failed");
+            }
+        }
+        samples[s] = ns;
+        s += 1;
+    }
+    let checksum = checksum_world(&mut world);
+    return summarize(&mut samples, n, checksum);
+}
+
+/// Verifies `actual.checksum == expected`, printing an error on mismatch.
+/// @fails Propagates stderr write failures.
+fn check_checksum(
+    label: StringView,
+    n: usize,
+    expected: u64,
+    actual: u64
+): bool fails io::IoError {
+    if (actual != expected) {
+        try io::eprintln(
+            $"CHECKSUM MISMATCH N={n} {label}: expected={expected:X16} actual={actual:X16}"
+        );
+        return ok(false);
+    }
+    return ok(true);
+}
+
+/// Executes Workload 1 (dense iteration & block target comparison).
+/// @fails Propagates stdout/stderr write failures.
+fn run_workload_1(): bool fails io::IoError {
+    try io::println(
+        "=== Workload 1: Dense Iteration (seed=0x5EED_C0DE, dt=0.5, warmup=5, samples=30) ==="
+    );
+    let counts: usize[2] = [N_SMALL, N_LARGE];
+    var ci: usize = 0;
+    while (ci < counts.len()) {
+        let n = counts[ci];
+        let direct = bench_direct(n);
+        let blocked = bench_blocked(n);
+        let batches = bench_spindle_dense(n, BLOCK_32K, true);
+        let each = bench_spindle_dense(n, BLOCK_32K, false);
+
+        if (!try check_checksum("blocked_32k", n, direct.checksum, blocked.checksum)) {
+            return ok(false);
+        }
+        if (!try check_checksum("batches_pair_32k", n, direct.checksum, batches.checksum)) {
+            return ok(false);
+        }
+        if (!try check_checksum("each_pair_32k", n, direct.checksum, each.checksum)) {
+            return ok(false);
+        }
+
+        let b_ov = overhead_pct(blocked.median_ns_per_unit, direct.median_ns_per_unit);
+        let sp_b_ov = overhead_pct(batches.median_ns_per_unit, direct.median_ns_per_unit);
+        let sp_e_ov = overhead_pct(each.median_ns_per_unit, direct.median_ns_per_unit);
+
+        try io::println(
+            $"N={n} direct_soa       median={direct.median_ns_per_unit:F3} ns/ent p95={direct.p95_ns_per_unit:F3} ns/ent ov=  0.0% checksum={direct.checksum:X16}"
+        );
+        try io::println(
+            $"N={n} blocked_soa_32k  median={blocked.median_ns_per_unit:F3} ns/ent p95={blocked.p95_ns_per_unit:F3} ns/ent ov={b_ov:F1}% checksum={blocked.checksum:X16}"
+        );
+        try io::println(
+            $"N={n} batches_pair_32k median={batches.median_ns_per_unit:F3} ns/ent p95={batches.p95_ns_per_unit:F3} ns/ent ov={sp_b_ov:F1}% checksum={batches.checksum:X16}"
+        );
+        try io::println(
+            $"N={n} each_pair_32k    median={each.median_ns_per_unit:F3} ns/ent p95={each.p95_ns_per_unit:F3} ns/ent ov={sp_e_ov:F1}% checksum={each.checksum:X16}"
+        );
+
+        if (n == N_LARGE) {
+            let b16 = bench_spindle_dense(n, BLOCK_16K, true);
+            let b32 = bench_spindle_dense(n, BLOCK_32K, true);
+            let b64 = bench_spindle_dense(n, BLOCK_64K, true);
+            if (!try check_checksum("block_16k", n, direct.checksum, b16.checksum)) {
+                return ok(false);
+            }
+            if (!try check_checksum("block_32k", n, direct.checksum, b32.checksum)) {
+                return ok(false);
+            }
+            if (!try check_checksum("block_64k", n, direct.checksum, b64.checksum)) {
+                return ok(false);
+            }
+            let o16 = overhead_pct(b16.median_ns_per_unit, direct.median_ns_per_unit);
+            let o32 = overhead_pct(b32.median_ns_per_unit, direct.median_ns_per_unit);
+            let o64 = overhead_pct(b64.median_ns_per_unit, direct.median_ns_per_unit);
+            try io::println(
+                $"N={n} target_16k       median={b16.median_ns_per_unit:F3} ns/ent p95={b16.p95_ns_per_unit:F3} ns/ent ov={o16:F1}% checksum={b16.checksum:X16}"
+            );
+            try io::println(
+                $"N={n} target_32k       median={b32.median_ns_per_unit:F3} ns/ent p95={b32.p95_ns_per_unit:F3} ns/ent ov={o32:F1}% checksum={b32.checksum:X16}"
+            );
+            try io::println(
+                $"N={n} target_64k       median={b64.median_ns_per_unit:F3} ns/ent p95={b64.p95_ns_per_unit:F3} ns/ent ov={o64:F1}% checksum={b64.checksum:X16}"
+            );
+        }
+        ci += 1;
+    }
+    return ok(true);
+}
+
+/// Benchmarks fragmented iteration over `archetypes` tag combinations for `n` entities.
+fn bench_fragmented(n: usize, archetypes: usize, use_batches: bool): BenchStats {
+    var world = World.create();
+    let first = populate_fragmented_world(&mut world, n, archetypes);
+    assert(world.archetype_count() == archetypes, "unexpected archetype count");
+    var plan = must_plan(
+        world.prepare_write_read<Position, Velocity>(),
+        "prepare_write_read frag",
+    );
+    let dt = hint::black_box(DT);
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        if (use_batches) {
+            must_ok(
+                world.batches_pair<
+                    Position,
+                    Velocity,
+                    f32,
+                    BatchKernel
+                >(&mut plan, &dt, integrate_batch,),
+                "frag batches warmup"
+            );
+        } else {
+            must_ok(
+                world.each_pair<
+                    Position,
+                    Velocity,
+                    f32,
+                    EachKernel
+                >(&mut plan, &dt, integrate_each,),
+                "frag each warmup"
+            );
+        }
+        w += 1;
+    }
+    var samples: u64[30] = [0; 30];
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        if (use_batches) {
+            must_ok(
+                world.batches_pair<
+                    Position,
+                    Velocity,
+                    f32,
+                    BatchKernel
+                >(&mut plan, &dt, integrate_batch,),
+                "frag batches step"
+            );
+        } else {
+            must_ok(
+                world.each_pair<
+                    Position,
+                    Velocity,
+                    f32,
+                    EachKernel
+                >(&mut plan, &dt, integrate_each,),
+                "frag each step"
+            );
+        }
+        let ns = elapsed_nanos(start);
+        match world.read(first, read_pos_x) {
+            ok(x) => {
+                let _obs = hint::black_box(x);
+            }
+            err(_) => {
+                assert(false, "world.read failed");
+            }
+        }
+        samples[s] = ns;
+        s += 1;
+    }
+    return summarize(&mut samples, n, world.archetype_count() as u64);
+}
+
+/// Executes Workload 2 (fragmentation across 1, 16, and 128 archetypes).
+/// @fails Propagates stdout write failures.
+fn run_workload_2() fails io::IoError {
+    try io::println("=== Workload 2: Fragmentation (N=10000, 7 tag types) ===");
+    let arch_counts: usize[3] = [1, 16, 128];
+    var i: usize = 0;
+    while (i < arch_counts.len()) {
+        let ac = arch_counts[i];
+        let batches = bench_fragmented(N_MEDIUM, ac, true);
+        let each = bench_fragmented(N_MEDIUM, ac, false);
+        try io::println(
+            $"arch={ac} batches_pair median={batches.median_ns_per_unit:F3} ns/ent p95={batches.p95_ns_per_unit:F3} ns/ent"
+        );
+        try io::println(
+            $"arch={ac} each_pair    median={each.median_ns_per_unit:F3} ns/ent p95={each.p95_ns_per_unit:F3} ns/ent"
+        );
+        i += 1;
+    }
+    return ok();
+}
+
+/// Executes Workload 3 (structural churn toggling `Frozen` via `Commands` + `flush_commands`).
+/// @fails Propagates stdout write failures.
+fn run_workload_3() fails io::IoError {
+    try io::println("=== Workload 3: Structural Churn (N=10000, Frozen toggle via Commands) ===");
+    let percents: usize[4] = [0, 1, 10, 50];
+    var pi: usize = 0;
+    while (pi < percents.len()) {
+        let pct = percents[pi];
+        let toggle_count = (N_MEDIUM * pct) / 100;
+        var world = World.create();
+        var entities = ArrayList<Entity>.with_capacity(N_MEDIUM);
+        var rng = SplitMix64.new(SEED);
+        var i: usize = 0;
+        while (i < N_MEDIUM) {
+            let p = Position {
+                x: next_unit_signed(&mut rng),
+                y: next_unit_signed(&mut rng),
+                z: next_unit_signed(&mut rng),
+            };
+            let v = Velocity {
+                x: next_unit_signed(&mut rng),
+                y: next_unit_signed(&mut rng),
+                z: next_unit_signed(&mut rng),
+            };
+            entities.push_within_capacity(
+                must_entity(world.create_pair(p, v), "churn spawn")
+            );
+            i += 1;
+        }
+        var cmds = world.new_commands();
+        var is_frozen = false;
+
+        var w: usize = 0;
+        while (w < WARMUP_STEPS) {
+            var k: usize = 0;
+            while (k < toggle_count) {
+                if (is_frozen) {
+                    must_ok(cmds.remove<Frozen>(entities[k]), "warmup remove Frozen");
+                } else {
+                    must_ok(cmds.add_tag<Frozen>(entities[k]), "warmup add Frozen");
+                }
+                k += 1;
+            }
+            match world.flush_commands(&mut cmds) {
+                ok(rep) => {
+                    assert(rep.is_clean(), "warmup flush not clean");
+                }
+                err(_) => {
+                    assert(false, "warmup flush failed");
+                }
+            }
+            is_frozen = !is_frozen;
+            w += 1;
+        }
+
+        var queue_samples: u64[30] = [0; 30];
+        var flush_samples: u64[30] = [0; 30];
+        var s: usize = 0;
+        while (s < SAMPLE_COUNT) {
+            let q_start = Instant.now();
+            var k: usize = 0;
+            while (k < toggle_count) {
+                if (is_frozen) {
+                    must_ok(cmds.remove<Frozen>(entities[k]), "remove Frozen");
+                } else {
+                    must_ok(cmds.add_tag<Frozen>(entities[k]), "add Frozen");
+                }
+                k += 1;
+            }
+            let q_ns = elapsed_nanos(q_start);
+
+            let f_start = Instant.now();
+            match world.flush_commands(&mut cmds) {
+                ok(rep) => {
+                    assert(rep.is_clean(), "flush not clean");
+                    assert(rep.applied == toggle_count as u64, "flush applied mismatch");
+                }
+                err(_) => {
+                    assert(false, "flush failed");
+                }
+            }
+            let f_ns = elapsed_nanos(f_start);
+
+            queue_samples[s] = q_ns;
+            flush_samples[s] = f_ns;
+            is_frozen = !is_frozen;
+            s += 1;
+        }
+
+        let q_stats = summarize(&mut queue_samples, N_MEDIUM, toggle_count as u64);
+        let f_stats = summarize(&mut flush_samples, N_MEDIUM, toggle_count as u64);
+        let q_per_op = if (toggle_count > 0) {
+            q_stats.median_total_ns / (toggle_count as f64)
+        } else {
+            0.0
+        };
+        let f_per_op = if (toggle_count > 0) {
+            f_stats.median_total_ns / (toggle_count as f64)
+        } else {
+            0.0
+        };
+        try io::println(
+            $"churn={pct}% cmds={toggle_count} queue_med={q_stats.median_ns_per_unit:F3} ns/ent ({q_per_op:F1} ns/op) queue_p95={q_stats.p95_ns_per_unit:F3} ns/ent | flush_med={f_stats.median_ns_per_unit:F3} ns/ent ({f_per_op:F1} ns/op) flush_p95={f_stats.p95_ns_per_unit:F3} ns/ent"
+        );
+        pi += 1;
+    }
+    return ok();
+}
+
+/// Executes Workload 4 (sequential read, shuffled read, and stale miss `alive`).
+/// @fails Propagates stdout write failures.
+fn run_workload_4() fails io::IoError {
+    try io::println("=== Workload 4: Lookup (N=10000) ===");
+    var world = World.create();
+    var rng = SplitMix64.new(SEED);
+    var seq = ArrayList<Entity>.with_capacity(N_MEDIUM);
+    var shuf = ArrayList<Entity>.with_capacity(N_MEDIUM);
+    var i: usize = 0;
+    while (i < N_MEDIUM) {
+        let p = Position {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        let v = Velocity {
+            x: next_unit_signed(&mut rng),
+            y: next_unit_signed(&mut rng),
+            z: next_unit_signed(&mut rng),
+        };
+        let e = must_entity(world.create_pair(p, v), "lookup spawn");
+        seq.push_within_capacity(e);
+        shuf.push_within_capacity(e);
+        i += 1;
+    }
+
+    // Fisher-Yates shuffle with deterministic seed.
+    var k = N_MEDIUM - 1;
+    while (k > 0) {
+        let j = (rng.next_u64() as usize) % (k + 1);
+        let tmp = shuf[k];
+        shuf[k] = shuf[j];
+        shuf[j] = tmp;
+        k -= 1;
+    }
+
+    // Create and destroy a matching set of entities in the same world for stale handles.
+    var stale = ArrayList<Entity>.with_capacity(N_MEDIUM);
+    i = 0;
+    while (i < N_MEDIUM) {
+        let e = must_entity(world.create_empty(), "stale spawn");
+        stale.push_within_capacity(e);
+        i += 1;
+    }
+    i = 0;
+    while (i < N_MEDIUM) {
+        must_ok(world.destroy(stale[i]), "stale destroy");
+        i += 1;
+    }
+
+    // Sequential valid read.
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        var acc: f32 = 0.0;
+        var idx: usize = 0;
+        while (idx < N_MEDIUM) {
+            match world.read(seq[idx], read_pos_x) {
+                ok(x) => {
+                    acc += x;
+                }
+                err(_) => {
+                    assert(false, "world.read failed");
+                }
+            }
+            idx += 1;
+        }
+        let _obs = hint::black_box(acc);
+        w += 1;
+    }
+    var seq_samples: u64[30] = [0; 30];
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        var acc: f32 = 0.0;
+        var idx: usize = 0;
+        while (idx < N_MEDIUM) {
+            match world.read(seq[idx], read_pos_x) {
+                ok(x) => {
+                    acc += x;
+                }
+                err(_) => {
+                    assert(false, "world.read failed");
+                }
+            }
+            idx += 1;
+        }
+        let ns = elapsed_nanos(start);
+        let _obs = hint::black_box(acc);
+        seq_samples[s] = ns;
+        s += 1;
+    }
+    let seq_stats = summarize(&mut seq_samples, N_MEDIUM, 0);
+
+    // Shuffled valid read.
+    w = 0;
+    while (w < WARMUP_STEPS) {
+        var acc: f32 = 0.0;
+        var idx: usize = 0;
+        while (idx < N_MEDIUM) {
+            match world.read(shuf[idx], read_pos_x) {
+                ok(x) => {
+                    acc += x;
+                }
+                err(_) => {
+                    assert(false, "world.read failed");
+                }
+            }
+            idx += 1;
+        }
+        let _obs = hint::black_box(acc);
+        w += 1;
+    }
+    var shuf_samples: u64[30] = [0; 30];
+    s = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        var acc: f32 = 0.0;
+        var idx: usize = 0;
+        while (idx < N_MEDIUM) {
+            match world.read(shuf[idx], read_pos_x) {
+                ok(x) => {
+                    acc += x;
+                }
+                err(_) => {
+                    assert(false, "world.read failed");
+                }
+            }
+            idx += 1;
+        }
+        let ns = elapsed_nanos(start);
+        let _obs = hint::black_box(acc);
+        shuf_samples[s] = ns;
+        s += 1;
+    }
+    let shuf_stats = summarize(&mut shuf_samples, N_MEDIUM, 0);
+
+    // Stale miss alive.
+    w = 0;
+    while (w < WARMUP_STEPS) {
+        var alive_hits: u64 = 0;
+        var idx: usize = 0;
+        while (idx < N_MEDIUM) {
+            if (world.alive(stale[idx])) {
+                alive_hits += 1;
+            }
+            idx += 1;
+        }
+        assert(alive_hits == 0, "stale entity unexpectedly alive");
+        let _obs = hint::black_box(alive_hits);
+        w += 1;
+    }
+    var stale_samples: u64[30] = [0; 30];
+    s = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        var alive_hits: u64 = 0;
+        var idx: usize = 0;
+        while (idx < N_MEDIUM) {
+            if (world.alive(stale[idx])) {
+                alive_hits += 1;
+            }
+            idx += 1;
+        }
+        let ns = elapsed_nanos(start);
+        assert(alive_hits == 0, "stale entity unexpectedly alive");
+        let _obs = hint::black_box(alive_hits);
+        stale_samples[s] = ns;
+        s += 1;
+    }
+    let stale_stats = summarize(&mut stale_samples, N_MEDIUM, 0);
+
+    try io::println(
+        $"seq_valid_read   median={seq_stats.median_ns_per_unit:F3} ns/lookup p95={seq_stats.p95_ns_per_unit:F3} ns/lookup"
+    );
+    try io::println(
+        $"shuf_valid_read  median={shuf_stats.median_ns_per_unit:F3} ns/lookup p95={shuf_stats.p95_ns_per_unit:F3} ns/lookup"
+    );
+    try io::println(
+        $"stale_miss_alive median={stale_stats.median_ns_per_unit:F3} ns/lookup p95={stale_stats.p95_ns_per_unit:F3} ns/lookup"
+    );
+    return ok();
+}
+
+/// Executes Workload 5 (query lifecycle costs across bind, warmed, new archetype, and block growth).
+/// @fails Propagates stdout write failures.
+fn run_workload_5() fails io::IoError {
+    try io::println("=== Workload 5: Query Lifecycle ===");
+    let dt = hint::black_box(DT);
+
+    // 5a: First bind (empty world + refresh).
+    var first_samples: u64[30] = [0; 30];
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        var world = World.create();
+        var counters = WorldCounters.new();
+        var plan = must_plan(
+            world.prepare_write_read<Position, Velocity>(),
+            "lifecycle first bind warmup",
+        );
+        must_ok(
+            refresh_plan(
+                world.world_id(),
+                world.generation(),
+                world.catalog_ref(),
+                &mut plan,
+                &mut counters,
+            ),
+            "refresh first bind warmup",
+        );
+        let _obs = hint::black_box(counters.cache_refreshes);
+        w += 1;
+    }
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        var world = World.create();
+        var counters = WorldCounters.new();
+        let start = Instant.now();
+        var plan = must_plan(
+            world.prepare_write_read<Position, Velocity>(),
+            "lifecycle first bind",
+        );
+        must_ok(
+            refresh_plan(
+                world.world_id(),
+                world.generation(),
+                world.catalog_ref(),
+                &mut plan,
+                &mut counters,
+            ),
+            "refresh first bind",
+        );
+        let ns = elapsed_nanos(start);
+        let _obs = hint::black_box(counters.cache_refreshes);
+        first_samples[s] = ns;
+        s += 1;
+    }
+    let first_stats = summarize(&mut first_samples, 1, 0);
+
+    // 5b: Warmed run (1 archetype, 1 entity, no-op kernel).
+    var warm_world = World.create();
+    let _e0 = must_entity(
+        warm_world.create_pair(
+            Position { x: 0.0, y: 0.0, z: 0.0 },
+            Velocity { x: 1.0, y: 0.0, z: 0.0 }
+        ),
+        "warm spawn",
+    );
+    var warm_plan = must_plan(
+        warm_world.prepare_write_read<Position, Velocity>(),
+        "warm plan",
+    );
+    must_ok(
+        warm_world.batches_pair<
+            Position,
+            Velocity,
+            f32,
+            BatchKernel
+        >(&mut warm_plan, &dt, noop_batch,),
+        "warm prime"
+    );
+    w = 0;
+    while (w < WARMUP_STEPS) {
+        must_ok(
+            warm_world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut warm_plan, &dt, noop_batch,),
+            "warm warmup"
+        );
+        w += 1;
+    }
+    var warm_samples: u64[30] = [0; 30];
+    s = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        must_ok(
+            warm_world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut warm_plan, &dt, noop_batch,),
+            "warm run"
+        );
+        let ns = elapsed_nanos(start);
+        let _obs = hint::black_box(warm_world.counters().visited_blocks);
+        warm_samples[s] = ns;
+        s += 1;
+    }
+    let warm_stats = summarize(
+        &mut warm_samples,
+        1,
+        warm_world.counters().cache_refreshes
+    );
+
+    // 5c: First run after adding a new matching archetype.
+    var new_arch_samples: u64[30] = [0; 30];
+    w = 0;
+    while (w < WARMUP_STEPS) {
+        var world = World.create();
+        let _e_base = must_entity(
+            world.create_pair(
+                Position { x: 0.0, y: 0.0, z: 0.0 },
+                Velocity { x: 1.0, y: 0.0, z: 0.0 }
+            ),
+            "new_arch base",
+        );
+        var plan = must_plan(
+            world.prepare_write_read<Position, Velocity>(),
+            "new_arch plan"
+        );
+        must_ok(
+            world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut plan, &dt, noop_batch,),
+            "new_arch prime"
+        );
+        var b = EntityBundle.new();
+        must_ok(b.with(Position { x: 1.0, y: 0.0, z: 0.0 }), "new_arch pos");
+        must_ok(b.with(Velocity { x: 1.0, y: 0.0, z: 0.0 }), "new_arch vel");
+        must_ok(b.with_tag<Tag0>(), "new_arch tag0");
+        let _e_new = must_entity(world.create_bundle(&mut b), "new_arch spawn");
+        must_ok(
+            world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut plan, &dt, noop_batch,),
+            "new_arch warmup run"
+        );
+        w += 1;
+    }
+    s = 0;
+    while (s < SAMPLE_COUNT) {
+        var world = World.create();
+        let _e_base = must_entity(
+            world.create_pair(
+                Position { x: 0.0, y: 0.0, z: 0.0 },
+                Velocity { x: 1.0, y: 0.0, z: 0.0 }
+            ),
+            "new_arch base",
+        );
+        var plan = must_plan(
+            world.prepare_write_read<Position, Velocity>(),
+            "new_arch plan"
+        );
+        must_ok(
+            world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut plan, &dt, noop_batch,),
+            "new_arch prime"
+        );
+        let refreshes_before = world.counters().cache_refreshes;
+        var b = EntityBundle.new();
+        must_ok(b.with(Position { x: 1.0, y: 0.0, z: 0.0 }), "new_arch pos");
+        must_ok(b.with(Velocity { x: 1.0, y: 0.0, z: 0.0 }), "new_arch vel");
+        must_ok(b.with_tag<Tag0>(), "new_arch tag0");
+        let _e_new = must_entity(world.create_bundle(&mut b), "new_arch spawn");
+        let start = Instant.now();
+        must_ok(
+            world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut plan, &dt, noop_batch,),
+            "new_arch run"
+        );
+        let ns = elapsed_nanos(start);
+        assert(
+            world.counters().cache_refreshes == refreshes_before + 1,
+            "expected 1 cache refresh"
+        );
+        new_arch_samples[s] = ns;
+        s += 1;
+    }
+    let new_arch_stats = summarize(&mut new_arch_samples, 1, 0);
+
+    // 5d: Same-layout block growth (no catalog revision bump, zero cache refresh).
+    var growth_samples: u64[30] = [0; 30];
+    w = 0;
+    while (w < WARMUP_STEPS) {
+        var world = World.with_forced_block_capacity(16);
+        var k: usize = 0;
+        while (k < 16) {
+            let _e = must_entity(
+                world.create_pair(
+                    Position { x: 0.0, y: 0.0, z: 0.0 },
+                    Velocity { x: 1.0, y: 0.0, z: 0.0 }
+                ),
+                "growth base",
+            );
+            k += 1;
+        }
+        var plan = must_plan(
+            world.prepare_write_read<Position, Velocity>(),
+            "growth plan"
+        );
+        must_ok(
+            world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut plan, &dt, noop_batch,),
+            "growth prime"
+        );
+        let _e_blk2 = must_entity(
+            world.create_pair(
+                Position { x: 1.0, y: 0.0, z: 0.0 },
+                Velocity { x: 1.0, y: 0.0, z: 0.0 }
+            ),
+            "growth blk2",
+        );
+        must_ok(
+            world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut plan, &dt, noop_batch,),
+            "growth warmup run"
+        );
+        w += 1;
+    }
+    s = 0;
+    while (s < SAMPLE_COUNT) {
+        var world = World.with_forced_block_capacity(16);
+        var k: usize = 0;
+        while (k < 16) {
+            let _e = must_entity(
+                world.create_pair(
+                    Position { x: 0.0, y: 0.0, z: 0.0 },
+                    Velocity { x: 1.0, y: 0.0, z: 0.0 }
+                ),
+                "growth base",
+            );
+            k += 1;
+        }
+        var plan = must_plan(
+            world.prepare_write_read<Position, Velocity>(),
+            "growth plan"
+        );
+        must_ok(
+            world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut plan, &dt, noop_batch,),
+            "growth prime"
+        );
+        let refreshes_before = world.counters().cache_refreshes;
+        let _e_blk2 = must_entity(
+            world.create_pair(
+                Position { x: 1.0, y: 0.0, z: 0.0 },
+                Velocity { x: 1.0, y: 0.0, z: 0.0 }
+            ),
+            "growth blk2",
+        );
+        let start = Instant.now();
+        must_ok(
+            world.batches_pair<
+                Position,
+                Velocity,
+                f32,
+                BatchKernel
+            >(&mut plan, &dt, noop_batch,),
+            "growth run"
+        );
+        let ns = elapsed_nanos(start);
+        assert(
+            world.counters().cache_refreshes == refreshes_before,
+            "unexpected cache refresh on block growth"
+        );
+        growth_samples[s] = ns;
+        s += 1;
+    }
+    let growth_stats = summarize(&mut growth_samples, 1, 0);
+
+    try io::println(
+        $"first_bind_empty     median={first_stats.median_total_ns:F1} ns p95={first_stats.p95_total_ns:F1} ns"
+    );
+    try io::println(
+        $"warmed_run_1ent      median={warm_stats.median_total_ns:F1} ns p95={warm_stats.p95_total_ns:F1} ns (refreshes={warm_stats.checksum})"
+    );
+    try io::println(
+        $"new_matching_arch    median={new_arch_stats.median_total_ns:F1} ns p95={new_arch_stats.p95_total_ns:F1} ns"
+    );
+    try io::println(
+        $"same_layout_blk_grow median={growth_stats.median_total_ns:F1} ns p95={growth_stats.p95_total_ns:F1} ns"
+    );
+    return ok();
+}
+
+/// Builds a fresh `SystemDecl` targeting `phase`.
+fn make_sys_decl(name: StringView, phase: PhaseId, uses_commands: bool): SystemDecl {
+    return SystemDecl {
+        id: SystemId { raw: 0 },
+        name: String.from(name),
+        phase: phase,
+        read_components: ArrayList<u32>.new(),
+        write_components: ArrayList<u32>.new(),
+        read_resources: ArrayList<u32>.new(),
+        write_resources: ArrayList<u32>.new(),
+        uses_commands: uses_commands,
+        is_exclusive: false,
+        after: ArrayList<SystemId>.new(),
+        before: ArrayList<SystemId>.new(),
+    };
+}
+
+/// Builds a 3-phase `Schedule` with 1 barrier after phase 1 and 4 no-op systems.
+fn build_three_phase_schedule(world_id: u64): Schedule {
+    var sched = Schedule.new(world_id);
+    let p0 = must_phase(sched.add_phase("input", false), "add_phase input");
+    let p1 = must_phase(sched.add_phase("simulate", true), "add_phase simulate");
+    let p2 = must_phase(sched.add_phase("present", false), "add_phase present");
+
+    let _s0 = must_system(
+        sched.add_system(
+            make_sys_decl("read_input", p0, false),
+            new fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        ),
+        "add_system read_input",
+    );
+    let s1 = must_system(
+        sched.add_system(
+            make_sys_decl("integrate", p1, true),
+            new fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        ),
+        "add_system integrate",
+    );
+    var d2 = make_sys_decl("resolve", p1, false);
+    d2.after.push(s1);
+    let _s2 = must_system(
+        sched.add_system(
+            move d2,
+            new fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        ),
+        "add_system resolve",
+    );
+    let _s3 = must_system(
+        sched.add_system(
+            make_sys_decl("render", p2, false),
+            new fn(_w: &mut World, _c: &mut Commands): Result<void, EcsError> {
+                return ok();
+            },
+        ),
+        "add_system render",
+    );
+    return sched;
+}
+
+/// Executes Workload 6 (3-phase `Schedule` compile time vs steady-state `run` with 1 barrier).
+/// @fails Propagates stdout write failures.
+fn run_workload_6() fails io::IoError {
+    try io::println("=== Workload 6: Scheduling (3 phases, 4 systems, 1 barrier) ===");
+    var world = World.create();
+    let wid = world.world_id();
+
+    var w: usize = 0;
+    while (w < WARMUP_STEPS) {
+        var sched = build_three_phase_schedule(wid);
+        must_ok(sched.compile(), "compile warmup");
+        w += 1;
+    }
+    var compile_samples: u64[30] = [0; 30];
+    var s: usize = 0;
+    while (s < SAMPLE_COUNT) {
+        var sched = build_three_phase_schedule(wid);
+        let start = Instant.now();
+        must_ok(sched.compile(), "compile sample");
+        let ns = elapsed_nanos(start);
+        compile_samples[s] = ns;
+        s += 1;
+    }
+    let compile_stats = summarize(&mut compile_samples, 1, 0);
+
+    var sched = build_three_phase_schedule(wid);
+    must_ok(sched.compile(), "compile steady");
+    w = 0;
+    while (w < WARMUP_STEPS) {
+        match sched.run(&mut world) {
+            ok(rep) => {
+                assert(rep.systems_executed == 4, "expected 4 systems executed");
+            }
+            err(_) => {
+                assert(false, "schedule run warmup failed");
+            }
+        }
+        w += 1;
+    }
+    var run_samples: u64[30] = [0; 30];
+    s = 0;
+    while (s < SAMPLE_COUNT) {
+        let start = Instant.now();
+        match sched.run(&mut world) {
+            ok(rep) => {
+                let ns = elapsed_nanos(start);
+                assert(rep.systems_executed == 4, "expected 4 systems executed");
+                let _obs = hint::black_box(rep.flush_reports.len());
+                run_samples[s] = ns;
+            }
+            err(_) => {
+                assert(false, "schedule run sample failed");
+            }
+        }
+        s += 1;
+    }
+    let run_stats = summarize(&mut run_samples, 1, 0);
+
+    try io::println(
+        $"schedule_compile_3p  median={compile_stats.median_total_ns:F1} ns p95={compile_stats.p95_total_ns:F1} ns"
+    );
+    try io::println(
+        $"schedule_run_3p_1bar median={run_stats.median_total_ns:F1} ns p95={run_stats.p95_total_ns:F1} ns"
+    );
+    return ok();
+}
+
+/// Entry point executing all §12.1 Spindle benchmark workloads.
+/// @fails Propagates standard output or error stream write failures.
+fn main(): i32 fails io::IoError {
+    if (!try run_workload_1()) {
+        return ok(1);
+    }
+    try run_workload_2();
+    try run_workload_3();
+    try run_workload_4();
+    try run_workload_5();
+    try run_workload_6();
+    return ok(0);
+}

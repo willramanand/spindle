@@ -1,0 +1,130 @@
+/// Getting-started example demonstrating plain-function reuse, batch queries, tags, and commands.
+module getting_started;
+
+import spindle::{EcsError, Entity, World};
+
+struct Position {
+    x: f32;
+    y: f32;
+}
+
+struct Velocity {
+    dx: f32;
+    dy: f32;
+}
+
+struct Step {
+    dt: f32;
+}
+
+struct Frozen {}
+
+/// Ordinary gameplay function with zero ECS dependency.
+fn integrate(p: &mut Position, v: &Velocity, step: &Step) {
+    p.x += v.dx * step.dt;
+    p.y += v.dy * step.dt;
+}
+
+/// Direct slice batch function matching Spindle's contiguous archetype columns.
+fn integrate_batch(ps: SliceMut<Position>, vs: Slice<Velocity>, step: &Step) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        ps[i].x += vs[i].dx * step.dt;
+        ps[i].y += vs[i].dy * step.dt;
+        i += 1;
+    }
+}
+
+type IntegrateFn = fn(&mut Position, &Velocity, &Step);
+type IntegrateBatchFn = fn(SliceMut<Position>, Slice<Velocity>, &Step);
+
+fn read_position(world: &World, e: Entity): Result<Position, EcsError> {
+    let res = world.read(
+        e,
+        fn(p: &Position): Position {
+            return *p;
+        },
+    );
+    return res;
+}
+
+fn run_example(): Result<bool, EcsError> {
+    let step = Step { dt: 0.5 };
+
+    // 1. Call `integrate` directly on local values (unit-test style, no ECS required).
+    var local_pos = Position { x: 1.0, y: 2.0 };
+    let local_vel = Velocity { dx: 4.0, dy: 6.0 };
+    integrate(&mut local_pos, &local_vel, &step);
+    if (local_pos.x != 3.0 || local_pos.y != 5.0) {
+        return ok(false);
+    }
+
+    // 2. Spawn entities in a Spindle world.
+    var world = World.create();
+    let e_moving = try world.create_pair(
+        Position { x: 1.0, y: 2.0 },
+        Velocity { dx: 4.0, dy: 6.0 },
+    );
+    let e_frozen = try world.create_pair(
+        Position { x: 10.0, y: 20.0 },
+        Velocity { dx: 100.0, dy: 100.0 },
+    );
+
+    // 3. Tag one entity as `Frozen` and prepare a motion query excluding `Frozen`.
+    try world.add_tag<Frozen>(e_frozen);
+    var motion = try world.prepare_write_read<Position, Velocity>();
+    try world.plan_exclude_tag<Frozen>(&mut motion);
+
+    // 4. Reuse the exact same `integrate` function through `each_pair`.
+    try world.each_pair<Position, Velocity, Step, IntegrateFn>(&mut motion, &step, integrate);
+
+    // 5. Run the contiguous slice version through `batches_pair`.
+    try world.batches_pair<
+        Position,
+        Velocity,
+        Step,
+        IntegrateBatchFn
+    >(&mut motion, &step, integrate_batch,);
+
+    let p_moving = try read_position(&world, e_moving);
+    let p_frozen = try read_position(&world, e_frozen);
+    if (p_moving.x != 5.0 || p_moving.y != 8.0) {
+        return ok(false);
+    }
+    if (p_frozen.x != 10.0 || p_frozen.y != 20.0) {
+        return ok(false);
+    }
+
+    // 6. Queue deferred destruction via `Commands` and apply at an explicit flush point.
+    var cmds = world.new_commands();
+    try cmds.destroy(e_frozen);
+    if (!world.alive(e_frozen)) {
+        return ok(false);
+    }
+    let report = try world.flush_commands(&mut cmds);
+    if (!report.is_clean() || report.applied != 1) {
+        return ok(false);
+    }
+    if (
+        world.alive(e_frozen) || !world.alive(e_moving) || world.entity_count() != 1
+    ) {
+        return ok(false);
+    }
+
+    return ok(true);
+}
+
+/// Entry point executing the getting-started walkthrough.
+fn main(): i32 {
+    match run_example() {
+        ok(passed) => {
+            if (passed) {
+                return 0;
+            }
+            return 1;
+        }
+        err(_) => {
+            return 2;
+        }
+    }
+}

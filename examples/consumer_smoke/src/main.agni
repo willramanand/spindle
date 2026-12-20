@@ -1,9 +1,270 @@
-/// External consumer smoke test importing `spindle`.
+/// External consumer smoke test exercising Spindle's public API without modifying Spindle.
 module consumer_smoke;
 
-import spindle;
+import spindle::{
+    Commands,
+    EcsError,
+    Entity,
+    EntityBundle,
+    PhaseId,
+    PreparedQuery,
+    RunReport,
+    Schedule,
+    SystemDecl,
+    SystemId,
+    World,
+};
+import std::cell::Cell;
+import std::collection::ArrayList;
+import std::shared::Shared;
+import std::string::{String, StringView};
 
-/// Entry point verifying `spindle` resolves and links as a path dependency.
+struct Position {
+    x: f32;
+    y: f32;
+}
+
+struct Velocity {
+    dx: f32;
+    dy: f32;
+}
+
+struct Health {
+    hp: i32;
+}
+
+struct Poisoned {}
+
+struct Step {
+    dt: f32;
+}
+
+fn integrate(p: &mut Position, v: &Velocity, step: &Step) {
+    p.x += v.dx * step.dt;
+    p.y += v.dy * step.dt;
+}
+
+fn integrate_batch(ps: SliceMut<Position>, vs: Slice<Velocity>, step: &Step) {
+    var i: usize = 0;
+    while (i < ps.len()) {
+        ps[i].x += vs[i].dx * step.dt;
+        ps[i].y += vs[i].dy * step.dt;
+        i += 1;
+    }
+}
+
+type IntegrateFn = fn(&mut Position, &Velocity, &Step);
+type IntegrateBatchFn = fn(SliceMut<Position>, Slice<Velocity>, &Step);
+
+fn make_decl(name: StringView, phase: PhaseId): SystemDecl {
+    return SystemDecl {
+        id: SystemId { raw: 0 },
+        name: String.from(name),
+        phase: phase,
+        read_components: ArrayList<u32>.new(),
+        write_components: ArrayList<u32>.new(),
+        read_resources: ArrayList<u32>.new(),
+        write_resources: ArrayList<u32>.new(),
+        uses_commands: false,
+        is_exclusive: false,
+        after: ArrayList<SystemId>.new(),
+        before: ArrayList<SystemId>.new(),
+    };
+}
+
+fn read_pos(w: &World, e: Entity): Result<Position, EcsError> {
+    let res = w.read(
+        e,
+        fn(p: &Position): Position {
+            return *p;
+        },
+    );
+    return res;
+}
+
+fn read_hp(w: &World, e: Entity): Result<i32, EcsError> {
+    let res = w.read(
+        e,
+        fn(h: &Health): i32 {
+            return h.hp;
+        },
+    );
+    return res;
+}
+
+fn read_step(w: &World): Result<Step, EcsError> {
+    let res = w.read_resource(
+        fn(s: &Step): Step {
+            return *s;
+        },
+    );
+    return res;
+}
+
+fn prepare_active_motion(w: &mut World): Result<PreparedQuery, EcsError> {
+    var plan = try w.prepare_write_read<Position, Velocity>();
+    try w.plan_exclude_tag<Poisoned>(&mut plan);
+    return ok(plan);
+}
+
+fn run_smoke(): Result<bool, EcsError> {
+    var world = World.create();
+    let step_id = try world.insert_resource(Step { dt: 0.5 });
+
+    // Spawn pair entities via create_pair.
+    let e_a = try world.create_pair(
+        Position { x: 1.0, y: 2.0 },
+        Velocity { dx: 4.0, dy: 6.0 },
+    );
+    let e_b = try world.create_pair(
+        Position { x: 10.0, y: 20.0 },
+        Velocity { dx: -2.0, dy: 8.0 },
+    );
+
+    // Spawn a multi-component entity via EntityBundle + create_bundle.
+    var bundle = EntityBundle.new();
+    try bundle.with(Position { x: 5.0, y: 5.0 });
+    try bundle.with(Velocity { dx: 2.0, dy: 2.0 });
+    try bundle.with(Health { hp: 15 });
+    let e_c = try world.create_bundle(&mut bundle);
+    if (!bundle.is_empty() || world.counters().migrations != 0) {
+        return ok(false);
+    }
+
+    // Track intra-phase vs post-barrier visibility of deferred commands.
+    let tag_hidden_before_barrier = Shared<Cell<bool>>.new(Cell.new(false));
+    let tag_visible_after_barrier = Shared<Cell<bool>>.new(Cell.new(false));
+    let seen_before = tag_hidden_before_barrier.clone();
+    let seen_after = tag_visible_after_barrier.clone();
+
+    var sched = Schedule.new(world.world_id());
+    let phase_sim = try sched.add_phase("simulate", true);
+    let phase_cleanup = try sched.add_phase("cleanup", true);
+
+    // Phase 1, system 1: row-wise each_pair using ordinary named function.
+    var d_rows = make_decl("integrate_rows", phase_sim);
+    d_rows.read_resources.push(step_id.raw);
+    let s_rows = try sched.add_system(
+        move d_rows,
+        new fn(w: &mut World, _cmds: &mut Commands): Result<void, EcsError> {
+            let step = try read_step(w);
+            var motion = try prepare_active_motion(w);
+            try w.each_pair<
+                Position,
+                Velocity,
+                Step,
+                IntegrateFn
+            >(&mut motion, &step, integrate);
+            return ok();
+        },
+    );
+
+    // Phase 1, system 2: slice-based batches_pair using direct batch function.
+    var d_batch = make_decl("integrate_batches", phase_sim);
+    d_batch.read_resources.push(step_id.raw);
+    d_batch.after.push(s_rows);
+    let s_batch = try sched.add_system(
+        move d_batch,
+        new fn(w: &mut World, _cmds: &mut Commands): Result<void, EcsError> {
+            let step = try read_step(w);
+            var motion = try prepare_active_motion(w);
+            try w.batches_pair<
+                Position,
+                Velocity,
+                Step,
+                IntegrateBatchFn
+            >(&mut motion, &step, integrate_batch,);
+            return ok();
+        },
+    );
+
+    // Phase 1, system 3: queue Poisoned tag on e_c via Commands.add_tag.
+    var d_poison = make_decl("mark_poisoned", phase_sim);
+    d_poison.uses_commands = true;
+    d_poison.after.push(s_batch);
+    let _s_poison = try sched.add_system(
+        move d_poison,
+        new fn [move e_c, move seen_before](
+            w: &mut World,
+            cmds: &mut Commands,
+        ): Result<void, EcsError> {
+            try cmds.add_tag<Poisoned>(e_c);
+            seen_before.get().set(!w.has<Poisoned>(e_c));
+            return ok();
+        },
+    );
+
+    // Phase 2, system 1: after barrier 1, Poisoned is visible; queue destroy via Commands.destroy.
+    var d_cleanup = make_decl("destroy_poisoned", phase_cleanup);
+    d_cleanup.uses_commands = true;
+    let _s_cleanup = try sched.add_system(
+        move d_cleanup,
+        new fn [move e_c, move seen_after](
+            w: &mut World,
+            cmds: &mut Commands,
+        ): Result<void, EcsError> {
+            let poisoned = w.has<Poisoned>(e_c);
+            seen_after.get().set(poisoned);
+            if (poisoned) {
+                try cmds.destroy(e_c);
+            }
+            return ok();
+        },
+    );
+
+    // Ensure e_c starts with expected Health before destruction.
+    let initial_hp = try read_hp(&world, e_c);
+    if (initial_hp != 15) {
+        return ok(false);
+    }
+
+    let report: RunReport = try sched.run_strict(&mut world);
+    if (report.systems_executed != 4 || !report.all_barriers_clean) {
+        return ok(false);
+    }
+    if (report.flush_reports.len() != 2) {
+        return ok(false);
+    }
+    if (
+        report.flush_reports[0].applied != 1 || report.flush_reports[1].applied != 1
+    ) {
+        return ok(false);
+    }
+    if (
+        !tag_hidden_before_barrier.get().get() || !tag_visible_after_barrier.get().get()
+    ) {
+        return ok(false);
+    }
+    if (world.alive(e_c) || !world.alive(e_a) || !world.alive(e_b)) {
+        return ok(false);
+    }
+    if (world.entity_count() != 2) {
+        return ok(false);
+    }
+
+    let pa = try read_pos(&world, e_a);
+    let pb = try read_pos(&world, e_b);
+    if (pa.x != 5.0 || pa.y != 8.0) {
+        return ok(false);
+    }
+    if (pb.x != 8.0 || pb.y != 28.0) {
+        return ok(false);
+    }
+
+    return ok(true);
+}
+
+/// Entry point verifying external consumer usage end-to-end.
 fn main(): i32 {
-    return 0;
+    match run_smoke() {
+        ok(passed) => {
+            if (passed) {
+                return 0;
+            }
+            return 1;
+        }
+        err(_) => {
+            return 2;
+        }
+    }
 }
